@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "stagehands"
+version = "0.2.0"
+description = "Manage coding agents across repositories and resume their native conversations."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["PyYAML>=6.0.2"]
+license = "MIT"
+license-files = ["LICENSE"]
+
+[project.scripts]
+stagehands = "stagehands.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["stagehands", "stagehands.*"]

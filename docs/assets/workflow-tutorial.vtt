@@ -1,0 +1,116 @@
+WEBVTT
+
+00:00.460 --> 00:08.096
+Set up a reusable pyorchestrate workflow for two Git repos, open the
+board, and send a change from an implementer to a reviewer.
+
+00:08.166 --> 00:12.484
+You’ll also see how to write longer prompts and find out what each role
+is doing.
+
+00:13.710 --> 00:21.183
+From the pyorchestrate source folder, create a virtual environment,
+install the project, and activate the environment.
+
+00:21.253 --> 00:27.850
+Install tmux and sign in to your chosen provider’s CLI. Run doctor to
+check your setup, then start the daemon.
+
+00:29.085 --> 00:36.006
+Register each existing Git checkout. The first argument is the alias
+you’ll use in the workflow. The second is the path.
+
+00:36.076 --> 00:41.511
+Here the repos are called API and web. Checkout V two is the task that
+groups their agents.
+
+00:42.752 --> 00:50.648
+Run workflow init to generate a starter YAML file in the current
+directory. The repo flag fills in the default repository alias.
+
+00:50.718 --> 00:54.920
+Open that file in your editor and adapt the two roles for the task you
+want to run.
+
+00:56.168 --> 01:06.430
+Name the task, then give each agent a provider, a prompt, and an
+expected outcome. The API developer uses the default repo. The web
+reviewer overrides it.
+
+01:06.500 --> 01:12.240
+The outcome is part of the agent’s assignment. You can use it to tell
+the agent what to report or produce.
+
+01:13.502 --> 01:17.775
+Roles are independent by default. Start each role when you want it to
+work.
+
+01:17.845 --> 01:27.496
+Add a handoff route when one role should pass a change to another. Here
+the API developer can send work to the web reviewer. Manual wake leaves
+that handoff in the inbox.
+
+01:28.752 --> 01:38.762
+Apply the YAML to prepare the task, roles, and any handoff routes. Roles
+start out unstarted. Applying the same definitions again reuses the
+saved setup.
+
+01:38.832 --> 01:42.117
+Open checkout V two to see both repos on one board.
+
+01:43.377 --> 01:50.039
+Use the arrow keys to select the API developer. Press U to start it with
+the saved prompt and expected outcome.
+
+01:50.109 --> 01:55.677
+The question mark opens the shortcut list. It includes A for Activity
+and H for handoffs.
+
+01:56.918 --> 02:03.981
+Press S to send a prompt. In this recording it starts the unstarted role
+with a new prompt. Long text wraps as you type.
+
+02:04.051 --> 02:12.541
+Paste several lines, or use Control N to add another line. Enter submits
+and Escape cancels. Assignment and handoff fields wrap too.
+
+02:13.793 --> 02:19.605
+The board shows the current action and elapsed time. Select a role and
+press A for its live timeline.
+
+02:19.675 --> 02:26.956
+Here a test command waits for approval, runs, and finishes with exit
+zero. The agents are scripted and the test run is real.
+
+02:28.210 --> 02:34.360
+With the API developer selected, press H, choose the web reviewer, and
+write what you want checked.
+
+02:34.430 --> 02:42.909
+Choose yes to attach the Git diff from the API checkout. A managed Codex
+role can also send over that route when you ask it to use the handoff
+tool.
+
+02:44.168 --> 02:50.144
+With manual wake, the reviewer stays unstarted while the handoff is
+pending. Select it and press U.
+
+02:50.214 --> 02:57.964
+The reviewer gets the diff and its own saved assignment. It works in its
+web checkout. Open Activity to confirm the handoff was delivered.
+
+02:59.210 --> 03:07.844
+For a new task, set wake to on handoff in the YAML and apply it. When a
+handoff is sent, an eligible recipient can start automatically.
+
+03:07.914 --> 03:13.923
+For an existing link, use L to change its wake policy and W on the
+recipient to choose on event.
+
+03:15.168 --> 03:20.307
+From the Orchestrator pane, press Q to detach. The daemon keeps the
+roles running.
+
+03:20.377 --> 03:25.412
+When you return, open the same task board to check activity and continue
+the workflow.

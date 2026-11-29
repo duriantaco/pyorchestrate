@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="stagehands">
+  <defs>
+    <clipPath id="sh-frame"><rect width="120" height="120" rx="26"/></clipPath>
+    <linearGradient id="sh-drape" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#9E2A24"/>
+      <stop offset="0.55" stop-color="#D9443A"/>
+      <stop offset="1" stop-color="#B8352D"/>
+    </linearGradient>
+    <linearGradient id="sh-beam" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F6C453" stop-opacity="0.55"/>
+      <stop offset="1" stop-color="#F6C453" stop-opacity="0.04"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#sh-frame)">
+    <rect width="120" height="120" fill="#15171E"/>
+    <!-- spotlight -->
+    <path d="M51 18 H69 L95 96 H25 Z" fill="url(#sh-beam)"/>
+    <ellipse cx="60" cy="96" rx="36" ry="7" fill="#F6C453" opacity="0.22"/>
+    <!-- stage floor -->
+    <rect y="100" width="120" height="20" fill="#0D0E13"/>
+    <!-- terminal prompt on stage -->
+    <path d="M45 70 L55 78 L45 86" fill="none" stroke="#F6EFE3" stroke-width="5.5" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="60" y="81" width="15" height="5.5" rx="1.5" fill="#F6C453">
+      <animate attributeName="opacity" values="1;1;0;0" keyTimes="0;0.5;0.5;1" dur="1.2s" repeatCount="indefinite"/>
+    </rect>
+    <!-- curtains, tied back -->
+    <g id="sh-left">
+      <path d="M0 0 H42 C40 26 32 48 19 64 C25 82 30 102 32 120 H0 Z" fill="url(#sh-drape)"/>
+      <path d="M14 8 C14 30 12 48 10 62 M28 8 C27 30 22 48 15 62 M12 70 C14 88 16 104 16 120 M22 70 C25 88 26 104 27 120" fill="none" stroke="#7E1F1A" stroke-width="2" stroke-linecap="round" opacity="0.7"/>
+      <circle cx="19" cy="65" r="4.5" fill="#F6C453"/>
+    </g>
+    <use href="#sh-left" transform="translate(120 0) scale(-1 1)"/>
+    <!-- valance -->
+    <path d="M0 0 H120 V14 Q110 25 100 14 Q90 25 80 14 Q70 25 60 14 Q50 25 40 14 Q30 25 20 14 Q10 25 0 14 Z" fill="#8F2620"/>
+    <path d="M0 14 Q10 25 20 14 Q30 25 40 14 Q50 25 60 14 Q70 25 80 14 Q90 25 100 14 Q110 25 120 14" fill="none" stroke="#F6C453" stroke-width="2.2"/>
+  </g>
+</svg>

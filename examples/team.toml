@@ -1,0 +1,41 @@
+repo = "."
+base = "main"
+instructions = ["AGENTS.md"]
+# setup = "scripts/setup-dev.sh"
+
+[[agents]]
+name = "api"
+agent = "codex"
+role = "API engineer"
+task = "Add pagination to the list endpoint."
+
+[[agents]]
+name = "tests"
+agent = "claude"
+role = "Test engineer"
+task = "Cover page boundaries and empty results."
+skills = [".agents/skills/testing/SKILL.md"]
+
+[[agents]]
+name = "docs"
+agent = "opencode"
+role = "Technical writer"
+task = "Document pagination parameters and examples."
+
+[[agents]]
+name = "client"
+agent = "codex"
+role = "Client engineer"
+task = "Update the client to fetch the next page."
+
+[[agents]]
+name = "review"
+agent = "claude"
+role = "Reviewer"
+task = "Review the pagination design for compatibility."
+
+[[agents]]
+name = "release"
+agent = "codex"
+role = "Release engineer"
+task = "Prepare a changelog entry and rollout checklist."

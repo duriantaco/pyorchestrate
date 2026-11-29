@@ -1,0 +1,31 @@
+name: CLI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.11", "3.13"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      STAGEHANDS_REQUIRE_UNIX_SOCKET: "1"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install .
+      - run: |
+          cd "$RUNNER_TEMP"
+          stagehands --version
+          python -m unittest discover -s "$GITHUB_WORKSPACE/tests" -v

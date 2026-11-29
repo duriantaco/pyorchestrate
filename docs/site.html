@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Set up stagehands, define agent workflows across Git repositories, and follow their work and handoffs from the terminal.">
+  <meta name="theme-color" content="#121d28">
+  <title>stagehands Documentation</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="site.js"></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="wordmark" href="#top" aria-label="stagehands documentation home">
+        <span class="wordmark-icon" aria-hidden="true">&gt;_</span>
+        <span>stagehands</span>
+      </a>
+      <span class="header-label">Documentation</span>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" aria-labelledby="page-title">
+      <div class="container hero-inner">
+        <div class="hero-content">
+          <h1 id="page-title">Run your first agent workflow</h1>
+          <p>Define what each agent should do and which Git repository it works in. Start roles independently or link them to pass work between agents.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#quickstart">Get started</a>
+            <a class="button button-secondary" href="#video">Watch the tutorial</a>
+          </div>
+        </div>
+        <figure class="hero-example">
+          <figcaption class="example-caption">Activity view</figcaption>
+          <img src="assets/board-activity.webp" width="934" height="334" alt="The terminal Activity view shows a file change, a test command, and a completed turn.">
+        </figure>
+      </div>
+    </section>
+
+    <div class="container guide-layout">
+      <nav class="section-nav" aria-label="Guide sections">
+        <p class="nav-title">On this page</p>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="section-links" hidden>On this page</button>
+        <ul id="section-links">
+          <li><a href="#video">Video walkthrough</a></li>
+          <li><a href="#quickstart">Quickstart</a></li>
+          <li><a href="#tasks-and-repositories">Tasks and repositories</a></li>
+          <li><a href="#workflow-yaml">Workflow YAML</a></li>
+          <li><a href="#handoffs">Handoffs</a></li>
+          <li><a href="#board-controls">Board controls</a></li>
+          <li><a href="#activity-and-usage">Activity and usage</a></li>
+          <li><a href="#review-a-role">Review a role</a></li>
+          <li><a href="#workspace-setup-and-archive">Workspace setup and archive</a></li>
+          <li><a href="#native-sessions">Native sessions</a></li>
+          <li><a href="#how-it-works">How it works</a></li>
+          <li><a href="#troubleshooting">Troubleshooting</a></li>
+        </ul>
+      </nav>
+
+      <article class="guide-body" aria-label="User guide">
+        <section class="tutorial" id="video" aria-labelledby="video-title">
+          <div class="tutorial-intro">
+            <h2 id="video-title">Video walkthrough</h2>
+            <p>Follow two roles in separate repos from YAML setup to a Git diff handoff. See how to write multiline prompts and inspect agent activity. For newer features, see <a href="#several-repos-for-one-role">several repos for one role</a> and <a href="#activity-and-usage">board approvals</a>.</p>
+            <a class="media-link" href="assets/workflow-tutorial.mp4">Open video file <span>3 min 26 sec</span></a>
+          </div>
+          <video controls playsinline preload="none" poster="assets/tutorial-poster.webp" aria-label="stagehands workflow tutorial">
+            <source src="assets/workflow-tutorial.mp4" type="video/mp4">
+            <track kind="captions" label="English" src="assets/workflow-tutorial.vtt" srclang="en">
+            <p><a href="assets/workflow-tutorial.mp4">Open the workflow tutorial.</a></p>
+          </video>
+        </section>
+
+        {{CONTENT}}
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>stagehands documentation</span>
+      <a href="#top">Back to top</a>
+    </div>
+  </footer>
+</body>
+</html>

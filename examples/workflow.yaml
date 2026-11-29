@@ -1,0 +1,21 @@
+task: example
+# repo: app  # Use a registered alias or pass --repo when loading.
+
+agents:
+  implementer:
+    provider: codex
+    # extra_repos: [api, docs]  # Optional. Register each additional repo first.
+    prompt: |
+      Fix the issue and run the relevant tests.
+    expected_outcome: A proposed fix and a summary of the test results.
+  reviewer:
+    provider: claude
+    prompt: |
+      Review the existing code and identify regression risks.
+    expected_outcome: A list of risks with supporting file references.
+
+# Roles start independently. Uncomment this section to add a handoff route.
+# handoffs:
+#   - from: implementer
+#     to: reviewer
+#     wake: manual

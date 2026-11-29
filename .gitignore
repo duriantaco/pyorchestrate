@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+
+.DS_Store
+.env
+.env.*
+
+/ROADMAP.md
+/coordination.mp4
+/examples/record_coordination.py
+/stagehands-workflow-tutorial.mp4

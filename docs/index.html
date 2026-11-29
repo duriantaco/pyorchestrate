@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Set up stagehands, define agent workflows across Git repositories, and follow their work and handoffs from the terminal.">
+  <meta name="theme-color" content="#121d28">
+  <title>stagehands Documentation</title>
+  <link rel="stylesheet" href="styles.css">
+  <script defer src="site.js"></script>
+</head>
+<body id="top">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="wordmark" href="#top" aria-label="stagehands documentation home">
+        <span class="wordmark-icon" aria-hidden="true">&gt;_</span>
+        <span>stagehands</span>
+      </a>
+      <span class="header-label">Documentation</span>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero" aria-labelledby="page-title">
+      <div class="container hero-inner">
+        <div class="hero-content">
+          <h1 id="page-title">Run your first agent workflow</h1>
+          <p>Define what each agent should do and which Git repository it works in. Start roles independently or link them to pass work between agents.</p>
+          <div class="hero-actions">
+            <a class="button button-primary" href="#quickstart">Get started</a>
+            <a class="button button-secondary" href="#video">Watch the tutorial</a>
+          </div>
+        </div>
+        <figure class="hero-example">
+          <figcaption class="example-caption">Activity view</figcaption>
+          <img src="assets/board-activity.webp" width="934" height="334" alt="The terminal Activity view shows a file change, a test command, and a completed turn.">
+        </figure>
+      </div>
+    </section>
+
+    <div class="container guide-layout">
+      <nav class="section-nav" aria-label="Guide sections">
+        <p class="nav-title">On this page</p>
+        <button class="nav-toggle" type="button" aria-expanded="false" aria-controls="section-links" hidden>On this page</button>
+        <ul id="section-links">
+          <li><a href="#video">Video walkthrough</a></li>
+          <li><a href="#quickstart">Quickstart</a></li>
+          <li><a href="#tasks-and-repositories">Tasks and repositories</a></li>
+          <li><a href="#workflow-yaml">Workflow YAML</a></li>
+          <li><a href="#handoffs">Handoffs</a></li>
+          <li><a href="#board-controls">Board controls</a></li>
+          <li><a href="#activity-and-usage">Activity and usage</a></li>
+          <li><a href="#review-a-role">Review a role</a></li>
+          <li><a href="#workspace-setup-and-archive">Workspace setup and archive</a></li>
+          <li><a href="#native-sessions">Native sessions</a></li>
+          <li><a href="#how-it-works">How it works</a></li>
+          <li><a href="#troubleshooting">Troubleshooting</a></li>
+        </ul>
+      </nav>
+
+      <article class="guide-body" aria-label="User guide">
+        <section class="tutorial" id="video" aria-labelledby="video-title">
+          <div class="tutorial-intro">
+            <h2 id="video-title">Video walkthrough</h2>
+            <p>Follow two roles in separate repos from YAML setup to a Git diff handoff. See how to write multiline prompts and inspect agent activity. For newer features, see <a href="#several-repos-for-one-role">several repos for one role</a> and <a href="#activity-and-usage">board approvals</a>.</p>
+            <a class="media-link" href="assets/workflow-tutorial.mp4">Open video file <span>3 min 26 sec</span></a>
+          </div>
+          <video controls playsinline preload="none" poster="assets/tutorial-poster.webp" aria-label="stagehands workflow tutorial">
+            <source src="assets/workflow-tutorial.mp4" type="video/mp4">
+            <track kind="captions" label="English" src="assets/workflow-tutorial.vtt" srclang="en">
+            <p><a href="assets/workflow-tutorial.mp4">Open the workflow tutorial.</a></p>
+          </video>
+        </section>
+
+        <h2 id="quickstart">Quickstart</h2>
+<h3 id="install-and-sign-in">Install and sign in</h3>
+<p>Use macOS or Linux with Python 3.11 or newer, Git, and at least one provider CLI. Install tmux to use the board. The other stagehands commands work in a regular terminal.</p>
+<p>Run these commands from the stagehands source directory.</p>
+<pre><code class="language-sh">python3 -m venv .venv
+.venv/bin/python -m pip install .
+source .venv/bin/activate
+</code></pre>
+<p>Open <code>codex</code> or <code>claude</code> and sign in before starting agents. Use the same provider in both roles if you sign in to just one. Back in the shell, run the checks and start the daemon.</p>
+<pre><code class="language-sh">stagehands doctor
+stagehands daemon start
+</code></pre>
+<h3 id="open-your-first-board">Open your first board</h3>
+<p>The example uses two existing Git clones, <code>./api</code> and <code>./web</code>. Run these commands from their parent directory, or replace the paths with the locations of your clones.</p>
+<pre><code class="language-sh">stagehands repo add api ./api
+stagehands repo add web ./web
+stagehands workflow init --repo api
+</code></pre>
+<p>Open the generated <code>stagehands.yaml</code> in your editor. Replace its contents with the <a href="#workflow-yaml">workflow example</a>, and adapt the prompts and providers to your project. Then apply it and open the board.</p>
+<pre><code class="language-sh">stagehands workflow apply
+stagehands board checkout-v2
+</code></pre>
+<p>Applying the file leaves new roles unstarted. In the <strong>Orchestrator</strong> pane, select <code>api-dev</code> with the arrow keys and press <strong>U</strong> to start it. Press <strong>A</strong> to see its activity. Press the letter keys without Shift.</p>
+<h2 id="tasks-and-repositories">Tasks and repositories</h2>
+<table>
+<thead>
+<tr>
+<th>Term</th>
+<th>What it means</th>
+<th>Example</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Task</td>
+<td>A named piece of work that groups roles on one board</td>
+<td><code>checkout-v2</code></td>
+</tr>
+<tr>
+<td>Repository alias</td>
+<td>A short name for a registered local Git clone</td>
+<td><code>api</code> points to <code>./api</code></td>
+</tr>
+<tr>
+<td>Role</td>
+<td>A named agent with a provider, assignment, and one or more checkouts</td>
+<td><code>checkout-v2/api-dev</code></td>
+</tr>
+<tr>
+<td>Worktree</td>
+<td>The actual directory where the role works</td>
+<td>A separate Git worktree created for <code>api-dev</code></td>
+</tr>
+<tr>
+<td>Native session</td>
+<td>The provider's exact conversation, saved for that role</td>
+<td>The Codex thread tied to <code>checkout-v2/api-dev</code></td>
+</tr>
+</tbody>
+</table>
+<p><code>stagehands board checkout-v2</code> opens the task. Each role uses the default repository or its own override as its primary repo. Registering a repository records its path. Starting a role provisions its worktrees when needed. Use <code>stagehands repo list</code> to see your registered aliases.</p>
+<p><strong>One repository.</strong> From its Git checkout, run <code>stagehands repo add api .</code> and <code>stagehands workflow init --repo api</code>. In the workflow, keep <code>repo: api</code> at the top and omit <code>repo: web</code> under the reviewer. Both roles will start in separate worktrees of the same repository by default.</p>
+<p><strong>Two or more repositories.</strong> Register each checkout once and choose the alias under the role that needs it. One task can include API, frontend, and infrastructure roles together.</p>
+<p><strong>Same checkout.</strong> Use this when two roles need the same files, including uncommitted edits. Once the implementer role exists, press <strong>N</strong>, name the new role, and choose <strong>Share another role's checkout</strong> and <strong>read</strong> when prompted. The CLI equivalent adds a new role to the example task.</p>
+<pre><code class="language-sh">stagehands role add checkout-v2/api-reviewer --provider codex \
+  --checkout-of checkout-v2/api-dev --access read
+</code></pre>
+<p>A read-only reviewer inspects the implementer's checkout using the provider's read-only controls. Use a handoff with a Git diff when the reviewer should keep its own checkout and receive a snapshot of the changes.</p>
+<h3 id="several-repos-for-one-role">Several repos for one role</h3>
+<p>Register each repository once. To let one agent change the frontend and API together, give the role a primary repo and one or more extras.</p>
+<pre><code class="language-sh">stagehands repo add web ./web
+stagehands repo add api ./api
+stagehands up checkout-v2/full-stack --provider codex --repo web --extra-repo api
+</code></pre>
+<p>The conversation starts in a workspace with <code>web/</code> and <code>api/</code> side by side. Both are new managed worktrees. Each starts from its registered repo's current commit, and saved setup commands run in each checkout before the agent starts. Tell the agent which directories to work in and to read each repo's instructions. Keep a separate role per repo when you want independent conversations and explicit handoffs.</p>
+<p>The checkout set is fixed once the role is provisioned. Create a new role to change the checkout set after that point. The workspace root and conversation ID are kept on resume. Shared-checkout roles use a single repo.</p>
+<h2 id="workflow-yaml">Workflow YAML</h2>
+<p><code>workflow init</code> creates a starter file. The name defaults to <code>stagehands.yaml</code> in the current directory. If the file already exists, open it in your editor.</p>
+<pre><code class="language-yaml">task: checkout-v2
+repo: api
+agents:
+  api-dev:
+    provider: codex
+    prompt: |
+      Inspect checkout validation.
+      Fix how we handle invalid input and run the tests.
+    expected_outcome: The tests pass and the diff is ready to review.
+  web-reviewer:
+    provider: codex
+    repo: web
+    prompt: Inspect the web checkout for compatibility risks.
+    expected_outcome: A list of risks with supporting file references.
+</code></pre>
+<ul>
+<li><strong><code>task</code></strong> names the board. Each key under <strong><code>agents</code></strong> names a role on that board.</li>
+<li><strong><code>provider</code></strong> selects <code>codex</code> or <code>claude</code>.</li>
+<li><strong><code>prompt</code></strong> and <strong><code>expected_outcome</code></strong> become the role's saved assignment. The outcome tells the agent what to produce. Check the actual result in the role output.</li>
+<li><strong><code>extra_repos</code></strong> optionally lists additional registered repos for a role. For example, set <code>repo: web</code> and <code>extra_repos: [api, docs]</code> under one agent to give it three sibling worktrees.</li>
+<li><strong><code>repo</code></strong> under a role takes priority over the top-level <code>repo</code>. Pass <code>--repo api</code> to <code>workflow apply</code> to fill in a default when the YAML omits a top-level repo.</li>
+<li><strong><code>handoffs</code></strong> is optional. Omit it for independent roles in a new task.</li>
+</ul>
+<p>Pass an explicit file path to use a different filename.</p>
+<pre><code class="language-sh">stagehands workflow apply ./checkout.yaml
+</code></pre>
+<p>Treat applying a workflow as creating or reusing definitions. A repeat apply reuses matching roles and links. If a saved assignment, repo, or link policy conflicts, the apply fails as a whole. For an existing role, use <strong>E</strong> or <code>role configure</code> to change its assignment. Choose a new task name to apply a revised workflow as a separate task.</p>
+<h2 id="handoffs">Handoffs</h2>
+<p>A link defines one route between roles in a task. Send a handoff with <strong>H</strong> or the CLI. A managed Codex role can also send one when its <code>stagehands_handoff</code> tool is available.</p>
+<h3 id="keep-the-review-manual">Keep the review manual</h3>
+<p>Append this top-level block to the YAML and run <code>stagehands workflow apply</code> again to add the route.</p>
+<pre><code class="language-yaml">handoffs:
+  - from: api-dev
+    to: web-reviewer
+    wake: manual
+</code></pre>
+<ol>
+<li>Start <code>api-dev</code> and let it make a change.</li>
+<li>Select <code>api-dev</code>, press <strong>H</strong>, and choose <code>web-reviewer</code>. Write the review request and choose <strong>Yes</strong> to attach the source checkout's Git diff.</li>
+<li>Select <code>web-reviewer</code> and press <strong>U</strong> when ready. The reviewer gets the message, the attached diff, and its saved assignment. It runs in its own <code>web</code> checkout.</li>
+<li>Open the reviewer's Activity view with <strong>A</strong> to see the delivery receipt. Read the role output for the findings.</li>
+</ol>
+<p>The same handoff works from the CLI.</p>
+<pre><code class="language-sh">stagehands handoff checkout-v2/api-dev checkout-v2/web-reviewer \
+  --message 'Review the attached API diff for web compatibility.' --diff
+stagehands inbox checkout-v2/web-reviewer
+stagehands up checkout-v2/web-reviewer
+</code></pre>
+<p>The inbox moves from <code>pending</code> to <code>queued</code> when stagehands queues the turn. It reaches <code>delivered</code> when the provider starts that turn. The review result appears in the provider output.</p>
+<h3 id="wake-the-reviewer-automatically">Wake the reviewer automatically</h3>
+<p>For a new workflow, set the link's <code>wake</code> to <code>on-handoff</code> before applying it. That sets the new recipient's activation to <code>on_event</code>. For an existing task, update the route and the recipient's activation together.</p>
+<pre><code class="language-sh">stagehands link checkout-v2/api-dev checkout-v2/web-reviewer --wake on-handoff
+stagehands role activation checkout-v2/web-reviewer on_event
+</code></pre>
+<p>The board equivalents are <strong>L</strong> on the sender and <strong>W</strong> on the recipient. An incoming handoff can start a recipient when the route is enabled and automatic wake is available. A role stopped with <strong>D</strong> or <code>down</code> needs an explicit start. A disabled role or paused task also blocks automatic wake.</p>
+<h2 id="board-controls">Board controls</h2>
+<table>
+<thead>
+<tr>
+<th>Key</th>
+<th>Action</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td><strong>↑</strong> / <strong>↓</strong></td>
+<td>Select a role in the Orchestrator pane</td>
+</tr>
+<tr>
+<td><strong>?</strong></td>
+<td>Open shortcut help</td>
+</tr>
+<tr>
+<td><strong>N</strong> / <strong>E</strong></td>
+<td>Add a role or edit its assignment and model</td>
+</tr>
+<tr>
+<td><strong>U</strong></td>
+<td>Start the selected role and pick up pending handoffs</td>
+</tr>
+<tr>
+<td><strong>S</strong></td>
+<td>Send a prompt, starting the role if needed</td>
+</tr>
+<tr>
+<td><strong>A</strong></td>
+<td>Open the selected role's Activity</td>
+</tr>
+<tr>
+<td><strong>R</strong></td>
+<td>Open the selected role's diff and use <strong>C</strong> to load PR checks</td>
+</tr>
+<tr>
+<td><strong>T</strong></td>
+<td>Filter to roles that need attention</td>
+</tr>
+<tr>
+<td><strong>P</strong></td>
+<td>Review and decide a pending approval for the selected role</td>
+</tr>
+<tr>
+<td><strong>I</strong></td>
+<td>Show provider-reported usage and account allowance</td>
+</tr>
+<tr>
+<td><strong>H</strong> / <strong>L</strong> / <strong>W</strong></td>
+<td>Send a handoff, configure a route, or set wake mode</td>
+</tr>
+<tr>
+<td><strong>Enter</strong></td>
+<td>Focus the selected role's output pane</td>
+</tr>
+<tr>
+<td><strong>D</strong></td>
+<td>Stop a role and keep its worktree and conversation</td>
+</tr>
+<tr>
+<td><strong>X</strong></td>
+<td>Archive the selected task after confirmation</td>
+</tr>
+<tr>
+<td><strong>Q</strong></td>
+<td>Detach the board and leave the daemon running</td>
+</tr>
+</tbody>
+</table>
+<p>Prompts, assignments, and handoff messages wrap as you type. Paste multiple lines or press <strong>Ctrl+N</strong> to add a newline. Press <strong>Enter</strong> to submit or <strong>Esc</strong> to cancel. In Activity, use the arrows to scroll, <strong>End</strong> to jump to the latest event, and <strong>Esc</strong> to return.</p>
+<p>From any tmux pane, press <strong>Ctrl+B</strong> then <strong>D</strong> to detach. Use <code>stagehands board checkout-v2</code> again to return.</p>
+<h2 id="activity-and-usage">Activity and usage</h2>
+<p>Activity shows the current action and elapsed time, plus a timeline of commands, file edits, approvals, turn results, and handoffs the provider reports. If a role is waiting for approval, select it and press <strong>P</strong>. Scroll through the request, use the left or right arrow to choose <strong>Approve</strong> or <strong>Deny</strong>, and press <strong>Enter</strong>. The dialog starts on <strong>Cancel</strong>. From the CLI, use <code>stagehands approvals</code> to list requests and <code>stagehands approve</code> or <code>stagehands deny</code> with the request ID.</p>
+<p>Press <strong>T</strong> to see roles with a pending approval or handoff, a failed turn, or a conversation that needs recovery. Press <strong>T</strong> again to show all roles. Press <strong>I</strong> on a role to see tokens in its active native conversation and any allowance the provider has reported for that sign-in. Account allowance is shared across roles using the same provider configuration and profile. The view shows the observation time and resets when reported, and shows which data is unavailable.</p>
+<p>Use these commands to see role status, stream a role's events, or inspect its checkout and session. Press <strong>Ctrl+C</strong> to exit the watcher.</p>
+<pre><code class="language-sh">stagehands ps
+stagehands needs checkout-v2
+stagehands usage checkout-v2/api-dev
+stagehands watch checkout-v2/api-dev --follow
+stagehands inspect checkout-v2/api-dev
+</code></pre>
+<p>To refresh usage directly with the provider, open its CLI with the same sign-in. Use <code>/status</code> in Codex or <code>/usage</code> in Claude Code. <a href="https://learn.chatgpt.com/docs/pricing#where-can-i-see-my-current-usage-limits">Codex usage limits</a> · <a href="https://code.claude.com/docs/en/commands">Claude Code commands</a></p>
+<h2 id="review-a-role">Review a role</h2>
+<p>Press <strong>R</strong> on a role that has a checkout. The review shows its branch, local commit, and committed, staged, and unstaged changes. Untracked files are listed by name. Stage a new file to include its contents. Press <strong>R</strong> again to refresh or <strong>Esc</strong> to go back.</p>
+<p>Press <strong>C</strong> in the review to load the branch's PR and checks through GitHub CLI. Sign in with <code>gh auth login</code> using an account that can access the repository. The review shows the commit GitHub checked and flags when it differs from local <code>HEAD</code>. Local uncommitted edits are outside those checks.</p>
+<pre><code class="language-sh">stagehands review checkout-v2/api-dev
+stagehands review checkout-v2/api-dev --ci
+</code></pre>
+<p>For a multi-repo role, <strong>R</strong> asks which repo to review. In the CLI, review, run, and handoff attachments use the primary repo by default. Use <code>--repo</code> to select a sibling. The board asks which repo to use when attaching a diff from a multi-repo role. The example below uses the <code>web-reviewer</code> role from the workflow and a <a href="#workspace-setup-and-archive">saved run command</a> for <code>api</code>.</p>
+<pre><code class="language-sh">stagehands review checkout-v2/full-stack --repo api --ci
+stagehands run checkout-v2/full-stack --repo api
+stagehands link checkout-v2/full-stack checkout-v2/web-reviewer --wake manual
+stagehands handoff checkout-v2/full-stack checkout-v2/web-reviewer \
+  --message 'Review the API changes.' --repo api --diff
+</code></pre>
+<h2 id="workspace-setup-and-archive">Workspace setup and archive</h2>
+<p>Save a setup command and a run or test command for a registered repo. Setup runs once per new managed worktree before the agent starts. If it fails, update the command as needed and start the role again to retry in the same checkout. <code>run</code> executes the saved command in the role's checkout, prints its output, and returns its exit status. Use commands that finish within 60 seconds.</p>
+<pre><code class="language-sh">stagehands repo commands api --setup 'npm ci' --run 'npm test'
+stagehands up checkout-v2/api-dev
+stagehands run checkout-v2/api-dev
+</code></pre>
+<p>Run <code>stagehands repo commands api</code> to see the saved settings. Pass an empty string to <code>--setup</code> or <code>--run</code> to clear that command. The settings come from commands you save locally. Already provisioned worktrees keep their current setup.</p>
+<p>Press <strong>X</strong> to archive a task from the board. Archiving stops its managed roles and hides it from the board, while keeping files, branches, and history. Restoring makes it visible again. Start a role explicitly to reopen its conversation.</p>
+<pre><code class="language-sh">stagehands task archive checkout-v2
+stagehands task list --all
+stagehands task restore checkout-v2
+</code></pre>
+<h2 id="native-sessions">Native sessions</h2>
+<p>stagehands saves the provider's conversation ID, checkout, and configuration directory with the role. Stop a role and reopen that same conversation with <code>resume</code>.</p>
+<pre><code class="language-sh">stagehands down checkout-v2/api-dev
+stagehands resume checkout-v2/api-dev --detach
+</code></pre>
+<p>Use <code>up</code> to process waiting prompts and handoffs. Use <code>resume</code> to reopen the conversation by itself.</p>
+<p>To continue directly in the provider CLI, run the following command, then run the command it prints in your terminal. The release step stops stagehands's management of that native session before you open it directly.</p>
+<pre><code class="language-sh">stagehands native checkout-v2/api-dev --release
+</code></pre>
+<p>After closing the native CLI, use <code>resume</code> to return to the managed session. If Claude Code's ID is still reserved, send its first turn to create native history. If the provider reports missing history for an existing role, run <code>inspect</code> and check the saved checkout, ID, and provider configuration before binding a different conversation.</p>
+<h2 id="how-it-works">How it works</h2>
+<p>The CLI and tmux board talk to a local Python daemon. It runs the native Codex or Claude Code process for each started role. SQLite stores the role's checkout, exact native conversation ID, queued prompts, handoffs, and activity events. The provider keeps the conversation itself.</p>
+<p>By default, the first start creates a Git worktree and branch for each assigned repo, starting from the registered checkout's current commit. Git shares object storage with the original clone. Each worktree keeps its own checked-out files and index, so two roles can change the same repository independently. Pressing <strong>D</strong> stops a role and retains its worktrees. <a href="https://git-scm.com/docs/git-worktree">Git worktree documentation</a></p>
+<p>Workflows use the daemon's saved turns and explicit handoff routes. The native provider CLIs run the models and tools.</p>
+<p>PyYAML parses workflow files. The same Python validation runs when the CLI reads a file and when the daemon accepts it.</p>
+<h2 id="troubleshooting">Troubleshooting</h2>
+<table>
+<thead>
+<tr>
+<th>Symptom</th>
+<th>What to check</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>The board fails to open</td>
+<td>Run <code>stagehands doctor</code> and make sure tmux is on your PATH. Open the board from an interactive terminal.</td>
+</tr>
+<tr>
+<td>The workflow cannot find a repo</td>
+<td>Compare the YAML alias with <code>stagehands repo list</code>. Register the actual local Git checkout with <code>repo add</code>.</td>
+</tr>
+<tr>
+<td>The workflow conflicts with a saved role</td>
+<td>Apply it under a new task name, or use the board or CLI to update the existing role.</td>
+</tr>
+<tr>
+<td>A handoff stays pending</td>
+<td>Check <code>stagehands inbox checkout-v2/web-reviewer</code> and <code>stagehands links checkout-v2</code>. Start the recipient with <strong>U</strong> for manual delivery. For automatic wake, check the link, activation, and task pause state.</td>
+</tr>
+<tr>
+<td>The wrong provider account opens</td>
+<td>Check where you signed in. Set <code>CODEX_HOME</code> or <code>CLAUDE_CONFIG_DIR</code> before starting the daemon if you use a separate provider configuration directory.</td>
+</tr>
+</tbody>
+</table>
+
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>stagehands documentation</span>
+      <a href="#top">Back to top</a>
+    </div>
+  </footer>
+</body>
+</html>
