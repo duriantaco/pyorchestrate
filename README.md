@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-stagehands manages coding agents across Git repositories and keeps an exact binding to their native conversations. This MIT-licensed CLI supports local Codex and Claude Code sessions and explicit handoffs. It runs on macOS and Linux with Python 3.11+, Git, and at least one installed provider CLI.
+stagehands manages coding agents across Git repositories and keeps an exact binding to their native conversations. This MIT-licensed CLI supports local Codex, Claude Code, and Gemini CLI sessions and explicit handoffs. It runs on macOS and Linux with Python 3.11+, Git, and at least one installed provider CLI.
 
 [User guide](docs/guide.md) · [Video walkthrough](#reuse-a-workflow)
 
@@ -13,7 +13,7 @@ stagehands manages coding agents across Git repositories and keeps an exact bind
 
 ```sh
 stagehands board
-stagehands board cache-fix
+stagehands board cache-fix --panes 4
 ```
 
 The board opens in tmux. The **Orchestrator** pane shows your agents, their current activity, assignments, explicit routes, and inbox. Each role has a separate live pane showing its provider, selected model, task, and output.
@@ -23,7 +23,7 @@ The board opens in tmux. The **Orchestrator** pane shows your agents, their curr
 - **N** adds a role and asks for its provider, model, assignment, Git checkout, and optional custom branch name. A new role starts inactive.
 - **E** edits the selected role's assignment and model. The model selection applies to the next turn and keeps the same native conversation ID.
 - **U** starts the role. Its saved assignment becomes its first prompt unless a handoff is ready to deliver.
-- **S** sends a follow-up. **C** interrupts the active turn. **D** stops the role while retaining its worktree and conversation. **Enter** focuses its pane.
+- **S** sends a follow-up. **Shift+S** broadcasts one prompt to all visible roles. **C** interrupts the active turn. **D** stops the role while retaining its worktree and conversation. **Enter** focuses its pane.
 - **A** opens the selected role's live Activity view. See commands, file edits, approvals, turn results, and handoffs as the provider reports them. Use the arrow keys to scroll, **End** to jump to the latest activity, and **Esc** to go back.
 - **R** opens the role's Git diff. Press **C** there to read GitHub PR checks for the branch. **B** (or **!**) runs the repository's saved test/run command in a scrollable panel. [Review a role](docs/guide.md#review-a-role)
 - **O** opens a companion shell in the selected role's worktree. **V** releases and opens the native provider CLI in a new tmux window.
@@ -121,9 +121,26 @@ The link lets you send a handoff with **H** on the board. Both managed Codex and
 
 ## Work on a task
 
-Start an isolated agent directly from any local Git repository in one command (auto-registering the repo if needed):
+Start an isolated agent directly from any local Git repository in one command (auto-registering the repo if needed), or spin up **N** collaborating agents and tmux panes interactively with `stagehands spawn`:
 
 ```sh
+# Interactive wizard: pick collaboration mode (team / review / pipeline / parallel),
+# pane count, providers (codex, claude, gemini), models, and prompt
+stagehands spawn
+
+# Collaborating team (lead can delegate to peers AND spawn dynamic subagents that hand off to peers):
+stagehands spawn --mode team --agents lead:claude:sonnet,reviewer:codex:gpt-5.3-codex \
+  --prompt "Implement feature X, spawn a tester subagent to pass results to reviewer, and wait for review." \
+  --start --board
+
+# Builder + read-only reviewer on the same live checkout (auto-linked):
+stagehands spawn --mode review --agents impl:codex,rev:claude:opus --prompt "Fix bug Y." --start --board
+
+# Parallel race across 3 providers on separate worktrees:
+stagehands spawn --mode parallel --agents claude:sonnet,codex:gpt-5.4,gemini:gemini-2.5-pro \
+  --prompt "Propose the cleanest fix for issue #42." --start --board
+
+# Single-agent quickstart:
 stagehands quick 'Find why changes to imported modules can leave the scan cache stale.' \
   --branch fix/scan-cache --board
 ```
@@ -194,7 +211,7 @@ stagehands up cache-fix/reviewer
 
 Roles start with zero links. This route sends the message and selected diff in one direction. With manual wake, the handoff remains in the inbox until the operator starts the recipient. Use `--file`, `--test-result`, or `--ci-url` for other evidence. Claude's restricted tool inventory is verified in read-only roles. `inspect` distinguishes that provider restriction from Codex's read-only sandbox.
 
-For automatic wake, set the target's `role activation` to `on_event` and the link's wake policy to `on-handoff`. An explicit `down`, a disabled role, or `automation pause TASK` blocks automatic dispatch. A handoff bound to a conversation stays with that conversation after a replacement. Managed Codex and Claude Code roles started with the `stagehands_handoff` tool can submit a scoped handoff over an enabled route.
+For automatic wake, set the target's `role activation` to `on_event` and the link's wake policy to `on-handoff`. An explicit `down`, a disabled role, or `automation pause TASK` blocks automatic dispatch. A handoff bound to a conversation stays with that conversation after a replacement. Managed Codex and Claude Code roles have native `stagehands_handoff`, `stagehands_spawn_subagent`, and `stagehands_team_status` tools (and all providers—including Gemini CLI—can invoke `stagehands subagent`, `stagehands handoff`, and `stagehands team-status`) to spin up collaborating subagents and relay multi-hop handoffs automatically up to the task hop budget (`STAGEHANDS_MAX_AUTO_HOPS`, default 8).
 
 ## Local state and verification
 

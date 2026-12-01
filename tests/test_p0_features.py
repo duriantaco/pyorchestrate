@@ -353,7 +353,10 @@ class ClaudeHandoffParityTests(unittest.IsolatedAsyncioTestCase):
 
             listed = await rpc(2, "tools/list")
             names = [t["name"] for t in listed["result"]["tools"]]
-            self.assertEqual(names, ["permission_prompt", "stagehands_handoff"])
+            self.assertEqual(
+                names,
+                ["permission_prompt", "stagehands_handoff", "stagehands_team_status", "stagehands_spawn_subagent"],
+            )
 
             # Verify live Unix socket connect is permitted before asserting end-to-end socket RPC
             can_connect = True

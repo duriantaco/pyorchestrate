@@ -16,6 +16,7 @@ import tempfile
 from . import VERSION
 from .client import Client, DaemonUnavailable
 from .errors import OrchestrateError
+from .providers import PROVIDERS, PROVIDER_MODELS
 from .runtime import home, socket_path
 from .setup import doctor_warnings, ensure_tmux, format_doctor, tmux_install_hint
 from .workflow import DEFAULT_PATH, load_workflow, write_template
@@ -86,7 +87,7 @@ def parser() -> argparse.ArgumentParser:
     for name in ("add", "reconfigure"):
         entry = role.add_parser(name, parents=[fmt])
         entry.add_argument("selector", metavar="TASK/ROLE")
-        entry.add_argument("--provider", choices=("codex", "claude"), required=name == "add")
+        entry.add_argument("--provider", choices=PROVIDERS, required=name == "add")
         entry.add_argument("--repo", help="Registered repository alias.")
         repo_extras = entry if name == "add" else entry.add_mutually_exclusive_group()
         repo_extras.add_argument("--extra-repo", dest="extra_repos", action="append",
@@ -125,7 +126,7 @@ def parser() -> argparse.ArgumentParser:
     quick.add_argument("--path", type=Path, default=Path("."), help="Path inside a Git repository (default: .).")
     quick.add_argument("--task", help="Task label (auto-generated if omitted).")
     quick.add_argument("--role", default="agent", help="Role name (default: agent).")
-    quick.add_argument("--provider", choices=("codex", "claude"), help="Agent provider (auto-detected if omitted).")
+    quick.add_argument("--provider", choices=PROVIDERS, help="Agent provider (auto-detected if omitted).")
     quick.add_argument("--model", help="Native model ID or alias.")
     quick.add_argument("--branch", dest="branch_name", help="Custom Git branch name for the worktree.")
     quick.add_argument("--base", dest="base_ref", help="Git revision to branch from.")
@@ -133,12 +134,58 @@ def parser() -> argparse.ArgumentParser:
     quick.add_argument("--board", dest="open_board", action="store_true", help="Open the tmux board after starting.")
     quick.add_argument("--follow", action="store_true", help="Follow output after starting.")
 
+    spawn = commands.add_parser(
+        "spawn", parents=[fmt],
+        help="Interactively or directly spin up N agents (and tmux panes) with your chosen providers, models, and collaboration mode.",
+    )
+    spawn.add_argument("--path", type=Path, default=Path("."), help="Path inside a Git repository (default: .).")
+    spawn.add_argument("--task", help="Task label (auto-generated or prompted if omitted).")
+    spawn.add_argument("--mode", choices=("parallel", "review", "pipeline", "team"), default=None,
+                       help="Collaboration mode: parallel (separate), review (builder + read-only reviewer), pipeline (1->2->3), or team (hub + dynamic subagents).")
+    spawn.add_argument("--agents", help="Comma-separated providers or role:provider[:model] specs (e.g. claude:sonnet,codex,gemini or impl:codex,rev:claude).")
+    spawn.add_argument("--count", "-n", type=int, help="Number of agents / tmux panes to create.")
+    spawn.add_argument("--provider", choices=PROVIDERS, help="Provider to use with --count.")
+    spawn.add_argument("--model", help="Optional default model for spawned roles.")
+    spawn.add_argument("--prompt", help="Shared prompt (parallel) or lead agent prompt (review/pipeline/team).")
+    spawn.add_argument("--wake", choices=("on-handoff", "manual"), default="on-handoff",
+                       help="Wake policy for auto-wired links (default: on-handoff).")
+    spawn.add_argument("--worktree", default="new", help="new (default) or existing.")
+    spawn.add_argument("--start", action="store_true", help="Start spawned agents immediately.")
+    spawn.add_argument("--board", dest="open_board", action="store_true", help="Open the tmux board after spawning.")
+    spawn.add_argument("--panes", type=int, help="Number of visible tmux panes on the board (0-16).")
+
+    subagent = commands.add_parser(
+        "subagent", parents=[fmt],
+        help="Spawn a collaborating subagent under an existing role, auto-link it, and start it.",
+    )
+    subagent.add_argument("parent", metavar="TASK/PARENT", help="Spawning parent role (or defaults to $STAGEHANDS_SELECTOR).")
+    subagent.add_argument("name", help="Short role name for the new subagent.")
+    subagent.add_argument("--prompt", required=True, help="Task instructions for the subagent.")
+    subagent.add_argument("--provider", choices=PROVIDERS, help="Optional provider override.")
+    subagent.add_argument("--model", help="Optional model override.")
+    subagent.add_argument("--checkout", choices=("new", "shared_read"), default="new",
+                          help="Isolated worktree ('new') or read-only view of parent ('shared_read').")
+    subagent.add_argument("--handoff-to", dest="handoff_to",
+                          help="Role or TASK/ROLE the subagent should pass results to (defaults to parent).")
+    subagent.add_argument("--wake", choices=("on-handoff", "manual"), default="on-handoff")
+
+    commands.add_parser(
+        "team-status", parents=[fmt], help="Show roles and enabled handoff links for a role's task.",
+    ).add_argument("selector", metavar="TASK/ROLE")
+
+    broadcast = commands.add_parser(
+        "broadcast", parents=[fmt], help="Send one prompt to all roles in a task (or selected roles).",
+    )
+    broadcast.add_argument("--task", help="Limit broadcast to this task.")
+    broadcast.add_argument("--message", required=True, help="Prompt text to broadcast.")
+    broadcast.add_argument("selectors", metavar="TASK/ROLE", nargs="*", help="Optional specific roles.")
+
     up = commands.add_parser("up", parents=[fmt], help="Open the picker or start selected roles.")
     up.add_argument("selectors", metavar="TASK/ROLE", nargs="*")
     up.add_argument("--repo", help="Registered repo alias for a new role (auto-detects current repo if omitted).")
     up.add_argument("--extra-repo", dest="extra_repos", action="append",
                     help="Add a managed repo worktree for a new role. May be repeated.")
-    up.add_argument("--provider", choices=("codex", "claude"))
+    up.add_argument("--provider", choices=PROVIDERS)
     up.add_argument("--profile")
     up.add_argument("--worktree", help="new, existing, or a registered checkout path.")
     up.add_argument("--base", dest="base_ref", help="Pin a new managed worktree to this Git revision.")
@@ -203,6 +250,7 @@ def parser() -> argparse.ArgumentParser:
     board_view = commands.add_parser("board", aliases=["tui"], help="Open the interactive tmux orchestrator.")
     board_view.add_argument("task", nargs="?", help="Show roles for this task.")
     board_view.add_argument("--detach", action="store_true", help="Create the board and print the attach command.")
+    board_view.add_argument("--panes", type=int, help="Maximum visible role panes to tile in tmux (0-16, default 6).")
     doctor_cmd = commands.add_parser("doctor", parents=[fmt], help="Check local tools and Unix socket support.")
     doctor_cmd.add_argument("--fix", action="store_true", help="Offer to install missing dependencies (such as tmux).")
     doctor_cmd.add_argument("--yes", action="store_true", help="Confirm dependency installation without prompting.")
@@ -381,6 +429,16 @@ def choose(label: str, options: list[str]) -> str:
         print("Enter one of the listed numbers.", file=sys.stderr)
 
 
+def _choose_model_cli(provider: str) -> str | None:
+    options = ["provider default", *PROVIDER_MODELS.get(provider, ()), "custom model ID"]
+    picked = choose(f"Model ({provider})", options)
+    if picked == "provider default":
+        return None
+    if picked == "custom model ID":
+        return input(f"Custom {provider} model ID ").strip() or None
+    return picked
+
+
 def picker(client: Client) -> tuple[str, dict]:
     if not sys.stdin.isatty():
         raise OrchestrateError("The picker requires a terminal. Pass TASK/ROLE to stagehands up.")
@@ -396,12 +454,12 @@ def picker(client: Client) -> tuple[str, dict]:
         repos = [{"alias": name}]
     task = input("Task (existing or new) ").strip()
     role = input("Role name (implementer) ").strip() or "implementer"
-    provider = choose("Provider", ["codex", "claude"])
+    provider = choose("Provider", list(PROVIDERS))
     repo = choose("Repository", [row["alias"] for row in repos])
     checkout = choose("Checkout", ["new", "existing", "registered path"])
     if checkout == "registered path":
         checkout = str(Path(input("Worktree path ").strip()).expanduser().resolve())
-    model = input("Model ID or alias (empty uses provider default) ").strip()
+    model = _choose_model_cli(provider)
     prompt = input("Assignment (optional) ").strip()
     fields = {"repo": repo, "provider": provider, "worktree": checkout}
     if model:
@@ -419,7 +477,7 @@ def picker(client: Client) -> tuple[str, dict]:
 
 def doctor(client: Client) -> dict:
     tools = {}
-    for name in ("git", "codex", "claude", "tmux", "gh", "skylos"):
+    for name in ("git", "codex", "claude", "gemini", "tmux", "gh", "skylos"):
         exe = shutil.which(name)
         version = None
         if exe:
@@ -455,14 +513,226 @@ def _detect_provider(explicit: str | None) -> str:
     if explicit:
         return explicit
     default = os.environ.get("STAGEHANDS_DEFAULT_PROVIDER", "").strip().lower()
-    if default in ("codex", "claude"):
+    if default in PROVIDERS:
         return default
-    for candidate in ("claude", "codex"):
+    for candidate in ("claude", "codex", "gemini"):
         if shutil.which(candidate):
             return candidate
     raise OrchestrateError(
-        "No supported provider CLI (claude or codex) was found on PATH. Install one or pass --provider."
+        "No supported provider CLI (claude, codex, or gemini) was found on PATH. Install one or pass --provider."
     )
+
+
+def _parse_agent_specs(raw: str) -> list[dict]:
+    """Parse 'claude,codex,gemini', 'claude:sonnet,codex:gpt-5.4', or 'impl:codex:gpt-5.3-codex,rev:claude:opus'."""
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    if not items:
+        raise OrchestrateError("Pass at least one provider in --agents (e.g. --agents claude,codex,gemini).")
+    specs: list[dict] = []
+    counts: dict[str, int] = {}
+    used_names: set[str] = set()
+    for item in items:
+        parts = [piece.strip() for piece in item.split(":")]
+        model = None
+        if len(parts) == 1:
+            provider = parts[0]
+            counts[provider] = counts.get(provider, 0) + 1
+            name = f"{provider}-{counts[provider]}"
+        elif len(parts) == 2:
+            if parts[0] in PROVIDERS:
+                provider, model = parts[0], parts[1] or None
+                counts[provider] = counts.get(provider, 0) + 1
+                name = f"{provider}-{counts[provider]}"
+            else:
+                name, provider = parts[0], parts[1]
+        elif len(parts) == 3:
+            name, provider, model = parts[0], parts[1], parts[2] or None
+        else:
+            raise OrchestrateError(
+                f"Invalid agent spec {item!r}. Use provider, provider:model, role:provider, or role:provider:model."
+            )
+        if provider not in PROVIDERS:
+            raise OrchestrateError(f"Unknown provider {provider!r} in --agents. Choose {', '.join(PROVIDERS)}.")
+        if not name or name in used_names:
+            raise OrchestrateError(f"Duplicate or empty role name {name!r} in --agents.")
+        used_names.add(name)
+        specs.append({"name": name, "provider": provider, "model": model, "assignment": None})
+    return specs
+
+
+def _spawn_wizard(repo_alias: str, default_task: str | None) -> tuple[str, str, str, list[dict], bool, bool]:
+    if not sys.stdin.isatty():
+        raise OrchestrateError(
+            "Interactive spawn requires a terminal. Pass --agents (e.g. --agents claude,codex,gemini) or --count."
+        )
+    suggested_task = default_task or _quick_task_label(repo_alias, None)
+    task_label = input(f"Task name ({suggested_task}) ").strip() or suggested_task
+
+    mode_options = [
+        "team      — Coordinator + collaborating agents (can hand off & spawn subagents)",
+        "review    — Builder + read-only reviewer(s) on the same live checkout",
+        "pipeline  — Chained handoffs (Agent 1 → Agent 2 → Agent 3)",
+        "parallel  — Independent worktrees (agents work separately)",
+    ]
+    mode = choose("How should the agents work?", mode_options).split(" ", 1)[0]
+    wake = "on-handoff"
+    if mode != "parallel":
+        wake = choose("Handoff wake mode", ["on-handoff (automatic relay)", "manual (wait for your U key)"]).split(" ", 1)[0]
+
+    min_count = 2 if mode in ("review", "pipeline") else 1
+    default_count = 2
+    while True:
+        raw_count = input(f"How many agents / tmux panes? [{min_count}-16] ({default_count}) ").strip() or str(default_count)
+        if raw_count.isascii() and raw_count.isdecimal() and min_count <= int(raw_count) <= 16:
+            count = int(raw_count)
+            break
+        print(f"Enter a number between {min_count} and 16.", file=sys.stderr)
+
+    provider_labels = [
+        f"{p} ({'installed' if shutil.which(p) else 'not on PATH'})" for p in PROVIDERS
+    ]
+    default_role_names = {
+        "team": ("lead", "worker", "reviewer", "tester"),
+        "review": ("implementer", "reviewer", "auditor"),
+        "pipeline": ("planner", "implementer", "reviewer", "tester"),
+        "parallel": (),
+    }[mode]
+
+    roles: list[dict] = []
+    used: set[str] = set()
+    for idx in range(1, count + 1):
+        print(f"\nAgent {idx}/{count}:")
+        picked = choose("Provider", provider_labels)
+        provider = picked.split(" ", 1)[0]
+        model = _choose_model_cli(provider)
+        suggested_role = (
+            default_role_names[idx - 1]
+            if idx - 1 < len(default_role_names) and default_role_names[idx - 1] not in used
+            else f"{provider}-{idx}"
+        )
+        while True:
+            role_name = input(f"Role name ({suggested_role}) ").strip() or suggested_role
+            if role_name not in used:
+                used.add(role_name)
+                break
+            print(f"Role name {role_name!r} is already used in this task.", file=sys.stderr)
+        roles.append({"name": role_name, "provider": provider, "model": model, "assignment": None})
+
+    if mode == "parallel":
+        prompt_style = choose("Prompting", [
+            "One shared prompt for all agents",
+            "Separate prompt per agent",
+            "Skip for now (prompt inside board with S)",
+        ])
+        if prompt_style.startswith("One shared"):
+            shared = input("Shared prompt: ").strip() or None
+            for role in roles:
+                role["assignment"] = shared
+        elif prompt_style.startswith("Separate"):
+            for role in roles:
+                role["assignment"] = input(f"Prompt for {role['name']} (optional): ").strip() or None
+    else:
+        lead_prompt = input(f"\nInitial prompt for {roles[0]['name']} (optional): ").strip() or None
+        roles[0]["assignment"] = lead_prompt
+        for role in roles[1:]:
+            extra = input(f"Standing instructions for {role['name']} (optional): ").strip() or None
+            role["assignment"] = extra
+
+    start_now = (input("\nStart now? [Y/n] ").strip().lower() or "y") in ("y", "yes")
+    open_board = (input("Open tmux board now? [Y/n] ").strip().lower() or "y") in ("y", "yes")
+    return task_label, mode, wake, roles, start_now, open_board
+
+
+def _wire_spawn_collaboration(
+    client: Client,
+    task_label: str,
+    repo_alias: str,
+    mode: str,
+    wake: str,
+    role_specs: list[dict],
+    worktree: str,
+    start_now: bool,
+) -> tuple[list[dict], list[dict]]:
+    """Create roles, checkouts, collaboration links, and optionally start entry roles."""
+    selectors = [f"{task_label}/{spec['name']}" for spec in role_specs]
+    links_to_create: list[tuple[str, str]] = []
+    if mode == "review" and len(selectors) >= 2:
+        lead = selectors[0]
+        for reviewer in selectors[1:]:
+            links_to_create.append((lead, reviewer))
+            links_to_create.append((reviewer, lead))
+    elif mode == "pipeline" and len(selectors) >= 2:
+        for src, dst in zip(selectors, selectors[1:]):
+            links_to_create.append((src, dst))
+    elif mode == "team" and len(selectors) >= 2:
+        lead = selectors[0]
+        for member in selectors[1:]:
+            links_to_create.append((lead, member))
+            links_to_create.append((member, lead))
+        for src, dst in zip(selectors[1:], selectors[2:]):
+            links_to_create.append((src, dst))
+
+    outgoing_by_role: dict[str, list[str]] = {sel: [] for sel in selectors}
+    for src, dst in links_to_create:
+        outgoing_by_role[src].append(dst)
+
+    created = []
+    for index, (spec, selector) in enumerate(zip(role_specs, selectors)):
+        add_payload: dict = {"selector": selector, "provider": spec["provider"]}
+        if mode == "review" and index > 0:
+            add_payload["checkout_of"] = selectors[0]
+            add_payload["access"] = "read"
+        else:
+            add_payload["repo"] = repo_alias
+            add_payload["worktree"] = worktree
+        if spec.get("model"):
+            add_payload["model"] = spec["model"]
+
+        assignment = spec.get("assignment")
+        peers = outgoing_by_role[selector]
+        if mode != "parallel":
+            hints = [f"You are {selector} in stagehands task {task_label!r} (mode: {mode})."]
+            if peers:
+                hints.append(
+                    "Linked teammates you can hand off to via stagehands_handoff: " + ", ".join(peers) + "."
+                )
+            if mode == "team" and index == 0:
+                hints.append(
+                    "You can delegate to teammates via stagehands_handoff or dynamically create new specialists "
+                    "using stagehands_spawn_subagent (and set handoff_to so subagents pass work to other agents)."
+                )
+            elif mode == "review" and index > 0:
+                hints.append(
+                    f"You have read-only access to {selectors[0]}'s live checkout. Inspect the changes and "
+                    f"hand off clear findings back to {selectors[0]} via stagehands_handoff."
+                )
+            elif mode == "review" and index == 0 and peers:
+                hints.append(
+                    f"When your implementation is ready, hand it off to {peers[0]} via stagehands_handoff."
+                )
+            collab_footer = "\n".join(hints)
+            assignment = f"{assignment}\n\n[Stagehands collaboration]\n{collab_footer}" if assignment else collab_footer
+        if assignment:
+            add_payload["assignment"] = assignment
+
+        created.append(client.call("role.add", add_payload))
+
+    created_links = []
+    wake_targets: set[str] = set()
+    for src, dst in links_to_create:
+        created_links.append(client.call("link", {"source": src, "target": dst, "wake_policy": wake}))
+        if wake == "on-handoff":
+            wake_targets.add(dst)
+    for target in sorted(wake_targets):
+        client.call("role.activation", {"selector": target, "mode": "on_event"})
+
+    if start_now:
+        # In parallel mode start everyone; in linked auto-wake modes start the entry role(s) so downstream waits for handoffs.
+        to_start = selectors if (mode == "parallel" or wake == "manual") else [selectors[0]]
+        started_map = {sel: client.call("session.up", {"selector": sel}) for sel in to_start}
+        created = [started_map.get(row["selector"], row) for row in created]
+
+    return created, created_links
 
 
 def _quick_task_label(repo_alias: str, branch_name: str | None) -> str:
@@ -491,7 +761,7 @@ def execute(client: Client, args: argparse.Namespace) -> int | None:
     if cmd in ("board", "tui"):
         from .terminal import board
 
-        board(args.task, detach=args.detach)
+        board(args.task, detach=args.detach, max_panes=args.panes)
         return
     if cmd == "doctor":
         if args.fix and not shutil.which("tmux"):
@@ -655,6 +925,116 @@ def execute(client: Client, args: argparse.Namespace) -> int | None:
                 print(f"{row['selector']}  {row['attention']}")
         else:
             print("No roles need attention.")
+        return
+    if cmd == "spawn":
+        repo_path = args.path.expanduser().resolve()
+        repo = client.call("repo.ensure", {"path": str(repo_path)})
+        start_now = args.start
+        open_board = args.open_board
+        mode = args.mode or "parallel"
+        wake = args.wake
+        if args.agents:
+            if args.count is not None:
+                raise OrchestrateError("Use either --agents or --count, not both.")
+            task_label = args.task or _quick_task_label(repo["alias"], None)
+            role_specs = _parse_agent_specs(args.agents)
+            for spec in role_specs:
+                if not spec.get("model") and args.model:
+                    spec["model"] = args.model
+        elif args.count is not None:
+            if not 1 <= args.count <= 16:
+                raise OrchestrateError("--count must be between 1 and 16.")
+            provider = _detect_provider(args.provider)
+            task_label = args.task or _quick_task_label(repo["alias"], None)
+            role_specs = [
+                {"name": f"{provider}-{i}", "provider": provider, "model": args.model, "assignment": None}
+                for i in range(1, args.count + 1)
+            ]
+        else:
+            if json_output:
+                raise OrchestrateError("Pass --agents or --count when using --json with spawn.")
+            task_label, mode, wake, role_specs, start_now, open_board = _spawn_wizard(repo["alias"], args.task)
+
+        if args.prompt:
+            if mode == "parallel":
+                for spec in role_specs:
+                    spec["assignment"] = args.prompt
+            elif role_specs:
+                role_specs[0]["assignment"] = args.prompt
+
+        existing_tasks = {entry["label"] for entry in client.call("task.list", {"include_archived": True})}
+        if task_label not in existing_tasks:
+            client.call("task.new", {"label": task_label})
+
+        created, created_links = _wire_spawn_collaboration(
+            client, task_label, repo["alias"], mode, wake, role_specs, args.worktree, start_now,
+        )
+
+        summary = {
+            "task": task_label, "repo": repo["alias"], "mode": mode, "wake": wake,
+            "roles": created, "links": created_links, "started": start_now,
+        }
+        if json_output:
+            as_json(summary)
+        else:
+            print(f"Spawned {len(created)} role(s) in task {task_label} (repo {repo['alias']}, mode {mode}):")
+            for item in created:
+                model_label = item.get("model") or "default"
+                print(f"  {item['selector']}  {item['provider']} ({model_label})  {item.get('state', 'unstarted')}")
+            for link in created_links:
+                print(f"  link {link['source']} → {link['target']}  ({link['wake_policy']})")
+            if not open_board:
+                panes_flag = f" --panes {args.panes or len(created)}" if len(created) > 6 or args.panes is not None else ""
+                print(f"Open the board with: stagehands board {task_label}{panes_flag}")
+        if open_board:
+            from .terminal import board
+
+            pane_count = args.panes if args.panes is not None else len(created)
+            try:
+                board(task_label, max_panes=pane_count)
+            except OrchestrateError as error:
+                if not shutil.which("tmux"):
+                    print(f"stagehands: warning: {error}", file=sys.stderr)
+                    return
+                raise
+        return
+    if cmd == "subagent":
+        payload = {
+            "parent": args.parent,
+            "name": args.name,
+            "prompt": args.prompt,
+            "checkout": args.checkout,
+            "wake": args.wake,
+        }
+        for key in ("provider", "model", "handoff_to"):
+            if fields.get(key) is not None:
+                payload[key] = fields[key]
+        result = client.call("role.spawn_subagent", payload)
+        show(result, json_output)
+        return
+    if cmd == "team-status":
+        result = client.call("team.status", {"selector": args.selector})
+        if json_output:
+            as_json(result)
+        else:
+            print(f"Task {result['task']} (self: {result['self']})")
+            for row in result["roles"]:
+                print(f"  {row['selector']}  {row['provider']}  {row['access']}  {row['state']}")
+            for link in result["links"]:
+                print(f"  {link['source']} → {link['target']}  ({link['wake_policy']})")
+        return
+    if cmd == "broadcast":
+        payload = {"text": args.message}
+        if args.task:
+            payload["task"] = args.task
+        if args.selectors:
+            payload["selectors"] = args.selectors
+        result = client.call("task.broadcast", payload)
+        if json_output:
+            as_json(result)
+        else:
+            for item in result:
+                print(f"{item['selector']}  {item['action']}")
         return
     if cmd in ("quick", "add"):
         repo_path = args.path.expanduser().resolve()

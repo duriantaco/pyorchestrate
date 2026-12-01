@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .errors import OrchestrateError
+from .providers import PROVIDERS
 
 
 DEFAULT_PATH = Path("stagehands.yaml")
@@ -105,8 +106,8 @@ def parse_workflow(data: object, *, repo: str | None = None) -> Workflow:
             field,
         )
         provider = entry.get("provider")
-        if provider not in ("codex", "claude"):
-            raise OrchestrateError(f"{field}.provider must be codex or claude.")
+        if provider not in PROVIDERS:
+            raise OrchestrateError(f"{field}.provider must be one of: {', '.join(PROVIDERS)}.")
         access = entry.get("access", "write")
         if access not in ("read", "write"):
             raise OrchestrateError(f"{field}.access must be read or write.")

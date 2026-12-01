@@ -18,14 +18,22 @@ from ..errors import OrchestrateError
 
 PERMISSION_METHOD = "claude/permission/request"
 HANDOFF_METHOD = "stagehands/handoff"
+SPAWN_METHOD = "stagehands/spawn_subagent"
+TEAM_STATUS_METHOD = "stagehands/team_status"
 _SERVER = "stagehands"
 _TOOL = "permission_prompt"
 _HANDOFF_TOOL = "stagehands_handoff"
+_SPAWN_TOOL = "stagehands_spawn_subagent"
+_TEAM_STATUS_TOOL = "stagehands_team_status"
 HANDOFF_MCP_TOOL = f"mcp__{_SERVER}__{_HANDOFF_TOOL}"
+SPAWN_MCP_TOOL = f"mcp__{_SERVER}__{_SPAWN_TOOL}"
+TEAM_STATUS_MCP_TOOL = f"mcp__{_SERVER}__{_TEAM_STATUS_TOOL}"
+READ_ONLY_COLLAB_MCP_TOOLS = frozenset({HANDOFF_MCP_TOOL, TEAM_STATUS_MCP_TOOL})
 _SOCKET_ENV = "STAGEHANDS_CLAUDE_PERMISSION_SOCKET"
 _TOKEN_ENV = "STAGEHANDS_CLAUDE_PERMISSION_TOKEN"
 _ALLOW_PERMISSIONS_ENV = "STAGEHANDS_CLAUDE_ALLOW_PERMISSIONS"
 _ALLOW_HANDOFF_ENV = "STAGEHANDS_CLAUDE_ALLOW_HANDOFF"
+_ALLOW_SPAWN_ENV = "STAGEHANDS_CLAUDE_ALLOW_SPAWN"
 _MAX_FRAME = 1024 * 1024
 _MCP_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 _TOOL_SCHEMA = {
@@ -63,6 +71,33 @@ _HANDOFF_TOOL_SCHEMA = {
             },
         },
         "required": ["target", "message"],
+        "additionalProperties": False,
+    },
+}
+_SPAWN_TOOL_SCHEMA = {
+    "name": _SPAWN_TOOL,
+    "description": "Spawn a collaborating subagent role in the current stagehands task, auto-link it, and start it.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Short role name for the subagent (e.g. 'researcher', 'tester')."},
+            "prompt": {"type": "string", "description": "Task instructions for the subagent."},
+            "provider": {"type": "string", "enum": ["codex", "claude", "gemini"], "description": "Optional provider override."},
+            "model": {"type": "string", "description": "Optional model override."},
+            "checkout": {"type": "string", "enum": ["new", "shared_read"], "description": "Isolated worktree ('new') or read-only view of your checkout ('shared_read')."},
+            "handoff_to": {"type": "string", "description": "Role or TASK/ROLE the subagent should pass results to (defaults to you)."},
+            "wake": {"type": "string", "enum": ["on-handoff", "manual"], "description": "Whether the subagent's handoff wakes its recipient automatically."},
+        },
+        "required": ["name", "prompt"],
+        "additionalProperties": False,
+    },
+}
+_TEAM_STATUS_TOOL_SCHEMA = {
+    "name": _TEAM_STATUS_TOOL,
+    "description": "Inspect the roles, states, and active handoff routes in the current stagehands task.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {},
         "additionalProperties": False,
     },
 }
@@ -138,6 +173,7 @@ class PermissionBridge:
                 _TOKEN_ENV: self._token,
                 _ALLOW_PERMISSIONS_ENV: "1" if self._allow_permissions else "0",
                 _ALLOW_HANDOFF_ENV: "1" if self._allow_handoff else "0",
+                _ALLOW_SPAWN_ENV: "1" if (self._allow_handoff and self._allow_permissions) else "0",
             }
             fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
@@ -156,7 +192,10 @@ class PermissionBridge:
         if self._allow_permissions:
             self.argv = ("--mcp-config", str(config), "--permission-prompt-tool", f"mcp__{_SERVER}__{_TOOL}")
         else:
-            self.argv = ("--strict-mcp-config", "--mcp-config", str(config), "--allowedTools", HANDOFF_MCP_TOOL)
+            self.argv = (
+                "--strict-mcp-config", "--mcp-config", str(config),
+                "--allowedTools", ",".join(sorted(READ_ONLY_COLLAB_MCP_TOOLS)),
+            )
         return self
 
     async def __aexit__(self, *_exception) -> None:
@@ -188,9 +227,9 @@ class PermissionBridge:
         result = await self._on_request(wire_id, PERMISSION_METHOD, prompt)
         return isinstance(result, dict) and result.get("decision") == "accept"
 
-    async def _handoff(self, params: dict) -> dict:
+    async def _collab_call(self, method: str, params: dict) -> dict:
         wire_id = uuid4().hex
-        return await self._on_request(wire_id, HANDOFF_METHOD, params)
+        return await self._on_request(wire_id, method, params)
 
     async def _receive(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         pending = ()
@@ -206,13 +245,21 @@ class PermissionBridge:
             ):
                 return
             method = request.get("method")
-            if method == HANDOFF_METHOD:
+            if method in (HANDOFF_METHOD, SPAWN_METHOD, TEAM_STATUS_METHOD):
                 params = request.get("params")
-                if not self._allow_handoff or not _valid_handoff(params):
-                    writer.write(_frame({"ok": False, "error": "Handoffs are not enabled for this turn."}))
+                if params is None:
+                    params = {}
+                allowed = (
+                    self._allow_handoff
+                    and isinstance(params, dict)
+                    and (method != HANDOFF_METHOD or _valid_handoff(params))
+                    and (method != SPAWN_METHOD or self._allow_permissions)
+                )
+                if not allowed:
+                    writer.write(_frame({"ok": False, "error": f"{method} is not enabled or invalid for this turn."}))
                     await writer.drain()
                     return
-                operation = asyncio.create_task(self._handoff(params))
+                operation = asyncio.create_task(self._collab_call(method, params))
                 disconnect = asyncio.create_task(reader.read(1))
                 pending = (operation, disconnect)
                 done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
@@ -278,12 +325,13 @@ async def _ask_operator(prompt: dict) -> bool:
     return isinstance(result, dict) and result.get("approved") is True
 
 
-async def _send_handoff(params: dict) -> dict:
-    if not _valid_handoff(params):
+async def _send_collab(method: str, params: dict | None) -> dict:
+    payload = params if isinstance(params, dict) else {}
+    if method == HANDOFF_METHOD and not _valid_handoff(payload):
         return {"ok": False, "error": "Handoff requires a non-empty target (TASK/ROLE) and message."}
-    result = await _socket_call({"method": HANDOFF_METHOD, "params": params})
+    result = await _socket_call({"method": method, "params": payload})
     if not isinstance(result, dict):
-        return {"ok": False, "error": "Could not reach stagehands daemon for handoff."}
+        return {"ok": False, "error": f"Could not reach stagehands daemon for {method}."}
     return result
 
 
@@ -301,15 +349,21 @@ async def _call(request_id: int | str, tool_name: str, arguments: dict) -> None:
         # Claude requires one text content block containing JSON and no structuredContent.
         _send(request_id, result={"content": [{"type": "text", "text": json.dumps(decision)}]})
         return
-    if tool_name == _HANDOFF_TOOL:
-        response = await _send_handoff(arguments)
+    method_map = {
+        _HANDOFF_TOOL: HANDOFF_METHOD,
+        _SPAWN_TOOL: SPAWN_METHOD,
+        _TEAM_STATUS_TOOL: TEAM_STATUS_METHOD,
+    }
+    method = method_map.get(tool_name)
+    if method is not None:
+        response = await _send_collab(method, arguments)
         if response.get("ok"):
             _send(request_id, result={
                 "content": [{"type": "text", "text": json.dumps(response.get("result", {}))}],
             })
         else:
             _send(request_id, result={
-                "content": [{"type": "text", "text": str(response.get("error") or "Handoff failed.")}],
+                "content": [{"type": "text", "text": str(response.get("error") or f"{tool_name} failed.")}],
                 "isError": True,
             })
 
@@ -320,6 +374,9 @@ def _enabled_tools() -> list[dict]:
         tools.append(_TOOL_SCHEMA)
     if os.environ.get(_ALLOW_HANDOFF_ENV, "0") == "1":
         tools.append(_HANDOFF_TOOL_SCHEMA)
+        tools.append(_TEAM_STATUS_TOOL_SCHEMA)
+    if os.environ.get(_ALLOW_SPAWN_ENV, "0") == "1":
+        tools.append(_SPAWN_TOOL_SCHEMA)
     return tools
 
 

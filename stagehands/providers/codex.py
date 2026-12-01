@@ -43,6 +43,36 @@ _HANDOFF_TOOL = {
         "additionalProperties": False,
     },
 }
+_SPAWN_SUBAGENT_TOOL = {
+    "type": "function",
+    "name": "stagehands_spawn_subagent",
+    "description": "Spawn a collaborating subagent role in the current task, auto-link it, and start it.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "name": {"type": "string", "description": "Short role name for the subagent (e.g. 'researcher', 'tester')."},
+            "prompt": {"type": "string", "description": "Task instructions for the subagent."},
+            "provider": {"type": "string", "enum": ["codex", "claude", "gemini"], "description": "Optional provider override."},
+            "model": {"type": "string", "description": "Optional model override."},
+            "checkout": {"type": "string", "enum": ["new", "shared_read"], "description": "Isolated worktree ('new') or read-only view of your checkout ('shared_read')."},
+            "handoff_to": {"type": "string", "description": "Role or TASK/ROLE the subagent should pass results to (defaults to you)."},
+            "wake": {"type": "string", "enum": ["on-handoff", "manual"], "description": "Whether the subagent's handoff wakes its recipient automatically."},
+        },
+        "required": ["name", "prompt"],
+        "additionalProperties": False,
+    },
+}
+_TEAM_STATUS_TOOL = {
+    "type": "function",
+    "name": "stagehands_team_status",
+    "description": "Inspect the roles, states, and active handoff routes in the current stagehands task.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": False,
+    },
+}
+_COLLAB_TOOLS = [_HANDOFF_TOOL, _SPAWN_SUBAGENT_TOOL, _TEAM_STATUS_TOOL]
 
 
 class CodexRPCError(OrchestrateError):
@@ -168,7 +198,7 @@ class Codex:
         if self.model:
             params["model"] = self.model
         if self.allow_handoff:
-            params["dynamicTools"] = [_HANDOFF_TOOL]
+            params["dynamicTools"] = list(_COLLAB_TOOLS)
         result = await self._rpc("thread/start", params)
         thread = self._check_thread(result)
         self._check_access(result)
@@ -426,22 +456,38 @@ class Codex:
     async def _dynamic_tool(self, request_id: int | str, params: dict) -> dict:
         try:
             if not self.allow_handoff:
-                raise OrchestrateError("Agent handoffs are disabled for this conversation.")
-            if params.get("tool") != _HANDOFF_TOOL["name"] or params.get("namespace") is not None:
+                raise OrchestrateError("Agent collaboration tools are disabled for this conversation.")
+            if params.get("namespace") is not None:
                 raise OrchestrateError("The requested dynamic tool is unavailable.")
             if self._native_id is None or params.get("threadId") != self._native_id:
                 raise OrchestrateError("The dynamic tool call does not match the managed Codex conversation.")
+            tool_name = params.get("tool")
             args = params.get("arguments")
-            if not isinstance(args, dict) or args.keys() - _HANDOFF_TOOL["inputSchema"]["properties"].keys():
-                raise OrchestrateError("Handoff arguments must match the tool schema.")
-            payload = dict(args)
-            payload.setdefault("request_id", params.get("callId"))
-            for key in ("target", "message", "request_id"):
-                if not isinstance(payload.get(key), str) or not payload[key].strip():
-                    raise OrchestrateError(f"Handoff {key} must be nonempty text.")
-            if "evidence" in payload and not isinstance(payload["evidence"], dict):
-                raise OrchestrateError("Handoff evidence must be an object.")
-            result = await self.on_request(request_id, "stagehands/handoff", payload)
+            if args is None:
+                args = {}
+            if not isinstance(args, dict):
+                raise OrchestrateError("Tool arguments must be an object.")
+            if tool_name == _HANDOFF_TOOL["name"]:
+                if args.keys() - _HANDOFF_TOOL["inputSchema"]["properties"].keys():
+                    raise OrchestrateError("Handoff arguments must match the tool schema.")
+                payload = dict(args)
+                payload.setdefault("request_id", params.get("callId"))
+                for key in ("target", "message", "request_id"):
+                    if not isinstance(payload.get(key), str) or not payload[key].strip():
+                        raise OrchestrateError(f"Handoff {key} must be nonempty text.")
+                if "evidence" in payload and not isinstance(payload["evidence"], dict):
+                    raise OrchestrateError("Handoff evidence must be an object.")
+                result = await self.on_request(request_id, "stagehands/handoff", payload)
+            elif tool_name == _SPAWN_SUBAGENT_TOOL["name"]:
+                if args.keys() - _SPAWN_SUBAGENT_TOOL["inputSchema"]["properties"].keys():
+                    raise OrchestrateError("Subagent arguments must match the tool schema.")
+                result = await self.on_request(request_id, "stagehands/spawn_subagent", dict(args))
+            elif tool_name == _TEAM_STATUS_TOOL["name"]:
+                if args:
+                    raise OrchestrateError("stagehands_team_status takes no arguments.")
+                result = await self.on_request(request_id, "stagehands/team_status", {})
+            else:
+                raise OrchestrateError("The requested dynamic tool is unavailable.")
             text = json.dumps(result, ensure_ascii=True, separators=(",", ":"))
         except OrchestrateError as error:
             return {"success": False, "contentItems": [{"type": "inputText", "text": str(error)}]}

@@ -57,6 +57,9 @@ def provider_module(provider: str):
     if provider == "claude":
         from .providers import claude
         return claude
+    if provider == "gemini":
+        from .providers import gemini
+        return gemini
     return codex
 
 
@@ -180,6 +183,8 @@ class Service:
             if role["access"] == "read" and active_provider:
                 if role["provider"] == "codex":
                     enforcement = "codex-read-only"
+                elif role["provider"] == "gemini":
+                    enforcement = "gemini-plan-mode"
                 elif active_provider.read_only_toolset_verified:
                     enforcement = "claude-read-tools-only"
             view.update(
@@ -268,19 +273,42 @@ class Service:
                 turn_id = self.active_turns.get(session["id"])
                 if actor["active_session_id"] != session["id"] or not turn_id:
                     raise OrchestrateError("Handoffs require the source role's current managed turn.")
-                turn = self._turn(turn_id)
                 result = await self.handoff(
                     actor["selector"], params.get("target"), params.get("message"),
                     request_id=params.get("request_id") or str(wire_id), evidence=params.get("evidence"),
-                    actor_id=actor["id"], allow_auto=turn["origin"] in ("operator", "assignment"),
+                    actor_id=actor["id"], allow_auto=self._auto_handoff_allowed(actor),
                 )
                 return {key: result[key] for key in ("id", "target", "state")}
+            if method == "stagehands/spawn_subagent":
+                actor = self.store._role_by_id(role["id"])
+                turn_id = self.active_turns.get(session["id"])
+                if actor["active_session_id"] != session["id"] or not turn_id:
+                    raise OrchestrateError("Spawning a subagent requires an active managed turn.")
+                return await self.spawn_subagent(
+                    actor["selector"],
+                    name=params.get("name"),
+                    prompt=params.get("prompt"),
+                    provider=params.get("provider"),
+                    model=params.get("model"),
+                    checkout=params.get("checkout", "new"),
+                    handoff_to=params.get("handoff_to"),
+                    wake=params.get("wake", "on-handoff"),
+                    actor_id=actor["id"],
+                )
+            if method == "stagehands/team_status":
+                actor = self.store._role_by_id(role["id"])
+                return self.team_status(actor["selector"])
             return await self._request_approval(role, session["id"], wire_id, method, params)
 
         saved_config = session.get("native_config_dir")
         factory = self.provider_factories.get(session["provider"])
         if factory is None:
-            factory = self.provider_factory if session["provider"] == "codex" else module.Claude
+            if session["provider"] == "codex":
+                factory = self.provider_factory
+            elif session["provider"] == "claude":
+                factory = module.Claude
+            else:
+                factory = module.Gemini
         options = {"allow_handoff": managed} if session["provider"] == "codex" else {
             "allow_reserved": session.get("native_materialized") == 0,
             "allow_handoff": managed,
@@ -629,7 +657,187 @@ class Service:
         return self._turn(turn_id)
 
     @staticmethod
-    def _handoff_prompt(row: dict, assignment: str | None) -> str:
+    def _max_auto_hops() -> int:
+        raw = os.environ.get("STAGEHANDS_MAX_AUTO_HOPS", "8").strip()
+        if raw.isdecimal() and int(raw) >= 1:
+            return min(32, int(raw))
+        return 8
+
+    @staticmethod
+    def _max_task_roles() -> int:
+        raw = os.environ.get("STAGEHANDS_MAX_TASK_ROLES", "12").strip()
+        if raw.isdecimal() and int(raw) >= 1:
+            return min(32, int(raw))
+        return 12
+
+    def _auto_handoff_allowed(self, actor: dict) -> bool:
+        """Allow multi-hop agent collaboration up to a bounded hop budget per operator wave."""
+        row = self._row(
+            """SELECT COUNT(*) AS hops FROM turns t
+            JOIN sessions s ON s.id = t.session_id
+            JOIN roles r ON r.id = s.role_id
+            WHERE r.task_id = ? AND t.origin = 'handoff-automatic'
+              AND t.rowid > COALESCE((
+                  SELECT MAX(t2.rowid) FROM turns t2
+                  JOIN sessions s2 ON s2.id = t2.session_id
+                  JOIN roles r2 ON r2.id = s2.role_id
+                  WHERE r2.task_id = ? AND t2.origin IN ('operator', 'assignment')
+              ), 0)""",
+            actor["task_id"], actor["task_id"],
+        )
+        hops = int(row["hops"]) if row else 0
+        return hops < self._max_auto_hops()
+
+    def team_status(self, selector: str) -> dict:
+        role = self.store.role(selector)
+        task_label = role["task_label"]
+        peers = self._list_roles(task_label, activity=False)
+        links = [
+            {"source": link["source"], "target": link["target"], "wake_policy": link["wake_policy"]}
+            for link in self.routing.links(task_label)
+            if link["enabled"]
+        ]
+        return {
+            "self": role["selector"],
+            "task": task_label,
+            "roles": [
+                {
+                    "selector": row["selector"],
+                    "provider": row["provider"],
+                    "model": row.get("model") or row.get("effective_model"),
+                    "access": row["access"],
+                    "state": row["state"],
+                    "repo": row.get("repo"),
+                }
+                for row in peers
+            ],
+            "links": links,
+        }
+
+    async def spawn_subagent(
+        self,
+        parent: str,
+        *,
+        name: str | None,
+        prompt: str | None,
+        provider: str | None = None,
+        model: str | None = None,
+        checkout: str = "new",
+        handoff_to: str | None = None,
+        wake: str = "on-handoff",
+        actor_id: str = "operator",
+    ) -> dict:
+        parent_role = self.store.role(parent)
+        self._enabled(parent_role)
+        if parent_role["automation_paused"]:
+            raise OrchestrateError(f"Task {parent_role['task_label']!r} automation is paused.")
+        if not isinstance(name, str) or not name.strip():
+            raise OrchestrateError("Subagent requires a non-empty role name.")
+        if not isinstance(prompt, str) or not prompt.strip():
+            raise OrchestrateError("Subagent requires a non-empty prompt.")
+        if checkout not in ("new", "shared_read"):
+            raise OrchestrateError("Subagent checkout must be 'new' or 'shared_read'.")
+        if wake not in ("manual", "on-handoff"):
+            raise OrchestrateError("Subagent wake policy must be 'manual' or 'on-handoff'.")
+
+        task_label = parent_role["task_label"]
+        existing_roles = self.store.roles(task_label)
+        if len(existing_roles) >= self._max_task_roles():
+            raise OrchestrateError(
+                f"Task {task_label!r} reached the maximum of {self._max_task_roles()} roles."
+            )
+
+        sub_selector = f"{task_label}/{name.strip()}"
+        chosen_provider = provider or parent_role["provider"]
+        target_selector = parent_role["selector"]
+        if handoff_to:
+            target_selector = handoff_to.strip()
+            if "/" not in target_selector:
+                target_selector = f"{task_label}/{target_selector}"
+            target_role = self.store.role(target_selector)
+            if target_role["task_id"] != parent_role["task_id"]:
+                raise OrchestrateError("Subagent handoff_to target must belong to the same task.")
+
+        # Never allow privilege escalation from a read-only parent.
+        access = "read" if parent_role["access"] == "read" or checkout == "shared_read" else "write"
+        checkout_of = parent_role["selector"] if checkout == "shared_read" else None
+        repo = None if checkout_of else parent_role["repo"]
+
+        collab_note = (
+            f"\n\n[Stagehands collaboration]\n"
+            f"You are subagent {sub_selector}, spawned by {parent_role['selector']}.\n"
+            f"When your work is ready, hand off your findings/changes to {target_selector} "
+            f"using the stagehands_handoff tool (target={target_selector!r}, include diff=true if you edited files)."
+        )
+        full_assignment = prompt.strip() + collab_note
+
+        with self.store.write():
+            self.store.add_role(
+                sub_selector,
+                chosen_provider,
+                repo=repo,
+                checkout_of=checkout_of,
+                access=access,
+                worktree="new",
+                assignment=full_assignment,
+                model=model,
+            )
+            self.routing.link(parent_role["selector"], sub_selector, wake_policy="on-handoff")
+            self.routing.activation(sub_selector, "on_event")
+            self.routing.link(sub_selector, target_selector, wake_policy=wake)
+            if wake == "on-handoff":
+                target_row = self.store.role(target_selector)
+                if target_row["trigger_mode"] == "manual":
+                    self.routing.activation(target_selector, "on_event")
+            self._event(
+                "role.spawned_by_agent",
+                role=parent_role,
+                session=parent_role.get("active_session_id"),
+                payload={
+                    "parent": parent_role["selector"],
+                    "subagent": sub_selector,
+                    "provider": chosen_provider,
+                    "handoff_to": target_selector,
+                    "checkout": checkout,
+                },
+                actor_id=actor_id,
+            )
+        self._wake_viewers()
+        started = await self.up(sub_selector)
+        return {
+            "selector": sub_selector,
+            "parent": parent_role["selector"],
+            "provider": chosen_provider,
+            "model": started.get("model"),
+            "checkout": checkout,
+            "handoff_to": target_selector,
+            "state": started.get("state"),
+        }
+
+    async def broadcast(self, text: str, *, task: str | None = None, selectors: list[str] | None = None) -> list[dict]:
+        if not isinstance(text, str) or not text.strip():
+            raise OrchestrateError("Broadcast message must contain text.")
+        if selectors:
+            targets = [self.store.role(sel) for sel in selectors]
+        else:
+            targets = self.store.roles(task)
+        if not targets:
+            raise OrchestrateError("No roles available to broadcast to.")
+        results = []
+        for role in targets:
+            if role["trigger_mode"] == "disabled":
+                continue
+            sel = role["selector"]
+            view = self._view(role)
+            if view["state"] in ("unstarted", "recoverable", "stopped"):
+                res = await self.up(sel, prompt=text)
+                results.append({"selector": sel, "action": "up", "state": res.get("state")})
+            else:
+                turn = await self.send(sel, text)
+                results.append({"selector": sel, "action": "send", "turn_id": turn["id"]})
+        return results
+
+    def _handoff_prompt(self, row: dict, assignment: str | None, recipient_role: dict | None = None) -> str:
         evidence = row["evidence"]
         sections = [f"Handoff from {row['source']} to {row['target']}.", row["message"]]
         if assignment:
@@ -644,6 +852,17 @@ class Service:
             sections.append("Reported test result\n" + evidence["test_result"])
         if evidence.get("ci_url"):
             sections.append("CI evidence URL\n" + evidence["ci_url"])
+        if recipient_role is not None:
+            outgoing = [
+                link["target"] for link in self.routing.links(recipient_role["task_label"])
+                if link["enabled"] and link["source"] == recipient_role["selector"]
+            ]
+            if outgoing:
+                sections.append(
+                    "Stagehands collaboration routes: you can call stagehands_handoff to pass results to "
+                    + ", ".join(outgoing)
+                    + "."
+                )
         return "\n\n".join(sections)
 
     def _queue_handoffs(self, role: dict, session: dict, automatic_handoff: str | None) -> list[dict]:
@@ -663,7 +882,7 @@ class Service:
         for row in self.routing.pending(role["id"], session_id, automatic_handoff):
             row = self.routing.bind(row["id"], session_id)
             turn = self._enqueue(
-                role, session, self._handoff_prompt(row, role.get("assignment")), f"handoff:{row['id']}",
+                role, session, self._handoff_prompt(row, role.get("assignment"), role), f"handoff:{row['id']}",
                 "handoff-automatic" if automatic_handoff else "handoff",
                 actor_id=row["actor_id"], handoff_id=row["id"],
             )
@@ -758,8 +977,9 @@ class Service:
                 self.db.execute("UPDATE sessions SET state='working' WHERE id=?", (session_id,))
                 self._event("turn.submitting", role=role, session=session_id, turn=turn_id)
             try:
+                current_session = self._session(session_id) or session
                 provider.model = role.get("model")
-                native_turn = await provider.turn(session["native_id"], turn["text"])
+                native_turn = await provider.turn(current_session["native_id"], turn["text"])
                 self._started(role, session_id, turn_id, native_turn)
                 for method, params in self.pending_notices.pop(turn_id, ()):
                     await self._notice(role, session_id, method, params)
@@ -843,10 +1063,13 @@ class Service:
         if method == "session/materialized":
             session = self._session(session_id)
             if session and session["native_id"] == params.get("threadId"):
+                real_id = params.get("nativeId") or session["native_id"]
+                if real_id != session["native_id"]:
+                    self._available_native_id(session["provider"], real_id, session_id)
                 with self.db:
                     changed = self.db.execute(
-                        "UPDATE sessions SET native_materialized=1 WHERE id=? AND native_materialized=0",
-                        (session_id,),
+                        "UPDATE sessions SET native_id=?, native_materialized=1 WHERE id=? AND native_materialized=0",
+                        (real_id, session_id),
                     )
                     if changed.rowcount:
                         self._event("session.materialized", role=role, session=session_id, payload=params)
@@ -1153,7 +1376,11 @@ class Service:
             if release:
                 await self._down_locked(role)
             config_dir = session["native_config_dir"] or str(module.config_directory())
-            config_name = "CODEX_HOME" if session["provider"] == "codex" else "CLAUDE_CONFIG_DIR"
+            config_name = {
+                "codex": "CODEX_HOME",
+                "claude": "CLAUDE_CONFIG_DIR",
+                "gemini": "GEMINI_CLI_HOME",
+            }[session["provider"]]
             env = {config_name: config_dir}
             native_command = shlex.join(["env", f"{config_name}={config_dir}", *argv])
             return {
@@ -1292,6 +1519,14 @@ class Service:
                 args["selector"],
                 force=bool(args.get("force", False)),
                 keep_branch=bool(args.get("keep_branch", False)),
+            )
+        if op == "role.spawn_subagent":
+            return await self.spawn_subagent(**args)
+        if op == "team.status":
+            return self.team_status(args["selector"])
+        if op == "task.broadcast":
+            return await self.broadcast(
+                args["text"], task=args.get("task"), selectors=args.get("selectors"),
             )
         if op == "role.reconfigure":
             return self._reconfigure(**args)

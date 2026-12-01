@@ -21,6 +21,12 @@ _CLAUDE_TOKENS = {
     "cached_input_tokens": "cache_read_input_tokens",
     "cache_write_input_tokens": "cache_creation_input_tokens",
 }
+_GEMINI_TOKENS = {
+    "total_tokens": "total_tokens",
+    "input_tokens": "input_tokens",
+    "output_tokens": "output_tokens",
+    "cached_input_tokens": "cached",
+}
 _CLAUDE_WINDOWS = {
     "five_hour": "5-hour limit",
     "seven_day": "7-day limit",
@@ -77,6 +83,13 @@ def role_usage_update(provider: str, params: dict) -> dict | None:
         cost = _number(params.get("total_cost_usd"))
         if usage or context or cost is not None:
             return {"last": usage, "context_window": context, "cost_usd": cost}
+    if provider == "gemini":
+        stats = _object(params.get("stats"))
+        usage = _token_counts(stats, _GEMINI_TOKENS)
+        if "total_tokens" not in usage and "input_tokens" in usage and "output_tokens" in usage:
+            usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
+        if usage:
+            return {"last": usage, "context_window": None, "cost_usd": None}
     return None
 
 
@@ -92,10 +105,10 @@ def summarize_role(provider: str, events: Iterable[dict]) -> dict:
         if event.get("event") != "usage.role" or not (payload := _object(event.get("payload"))):
             continue
         turn_id = event.get("turn_id")
-        if provider == "claude" and not turn_id:
+        if provider in ("claude", "gemini") and not turn_id:
             continue
         latest = event
-        if provider == "claude":
+        if provider in ("claude", "gemini"):
             by_turn[turn_id] = payload
     if latest is None:
         return summary
@@ -106,7 +119,7 @@ def summarize_role(provider: str, events: Iterable[dict]) -> dict:
     )
     if provider == "codex":
         summary["totals"] = report.get("totals", {})
-    elif provider == "claude":
+    elif provider in ("claude", "gemini"):
         per_turn = [payload.get("last", {}) for payload in by_turn.values()]
         summary["totals"] = {
             key: sum(counts[key] for counts in per_turn)

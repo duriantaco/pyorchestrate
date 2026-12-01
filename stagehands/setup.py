@@ -116,11 +116,11 @@ def doctor_warnings(report: dict, *, platform: str | None = None, which=shutil.w
             "component": "git",
             "message": "git is missing. Install Git to manage worktrees and repositories.",
         })
-    if not (tools.get("codex") or {}).get("path") and not (tools.get("claude") or {}).get("path"):
+    if not any((tools.get(name) or {}).get("path") for name in ("codex", "claude", "gemini")):
         warnings.append({
             "level": "error",
             "component": "providers",
-            "message": "Neither codex nor claude CLI was found on PATH. Install at least one provider CLI.",
+            "message": "None of codex, claude, or gemini CLI was found on PATH. Install at least one provider CLI.",
         })
     if not (tools.get("tmux") or {}).get("path"):
         warnings.append({

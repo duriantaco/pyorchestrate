@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .errors import OrchestrateError
 from .lifecycle import DEFAULT_TIMEOUTS, copy_worktree_includes, load_repo_config, validate_timeout
+from .providers import PROVIDERS
 from .workspace import Workspace, _git, _git_path, _worktrees, prepare
 
 
@@ -170,6 +171,39 @@ _MIGRATIONS = (
     ALTER TABLE repository_commands ADD COLUMN run_timeout INTEGER;
     ALTER TABLE repository_commands ADD COLUMN teardown_timeout INTEGER;
     """,
+    """CREATE TABLE roles_v11 (
+        id TEXT PRIMARY KEY,
+        task_id TEXT NOT NULL REFERENCES tasks(id),
+        name TEXT NOT NULL,
+        provider TEXT NOT NULL CHECK (provider IN ('codex', 'claude', 'gemini')),
+        profile TEXT,
+        trigger_mode TEXT NOT NULL DEFAULT 'manual'
+            CHECK (trigger_mode IN ('manual', 'on_event', 'disabled')),
+        suspended INTEGER NOT NULL DEFAULT 0,
+        active_session_id TEXT REFERENCES sessions(id),
+        repo_id TEXT NOT NULL REFERENCES repositories(id),
+        checkout_mode TEXT NOT NULL CHECK (checkout_mode IN ('new', 'existing', 'shared')),
+        checkout_path TEXT,
+        checkout_role_id TEXT REFERENCES roles(id),
+        access TEXT NOT NULL CHECK (access IN ('read', 'write')),
+        assignment TEXT,
+        model TEXT,
+        base_ref TEXT,
+        branch_name TEXT,
+        UNIQUE (task_id, name)
+    );
+    INSERT INTO roles_v11 (
+        id, task_id, name, provider, profile, trigger_mode, suspended, active_session_id,
+        repo_id, checkout_mode, checkout_path, checkout_role_id, access, assignment,
+        model, base_ref, branch_name
+    ) SELECT
+        id, task_id, name, provider, profile, trigger_mode, suspended, active_session_id,
+        repo_id, checkout_mode, checkout_path, checkout_role_id, access, assignment,
+        model, base_ref, branch_name
+    FROM roles;
+    DROP TABLE roles;
+    ALTER TABLE roles_v11 RENAME TO roles;
+    """,
 )
 
 _ROLE_SELECT = """
@@ -296,9 +330,13 @@ class Store:
         self.db = sqlite3.connect(path, timeout=10)
         self.db.row_factory = sqlite3.Row
         try:
-            self.db.execute("PRAGMA foreign_keys = ON")
             self.db.execute("PRAGMA journal_mode = WAL")
+            self.db.execute("PRAGMA foreign_keys = OFF")
             self._migrate()
+            self.db.execute("PRAGMA foreign_keys = ON")
+            violations = self.db.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise OrchestrateError("Database foreign key integrity check failed after migration.")
         except BaseException:
             self.db.close()
             raise
@@ -661,8 +699,8 @@ class Store:
         access: str,
         worktree: str,
     ) -> dict:
-        if provider not in ("codex", "claude"):
-            raise OrchestrateError(f"Unknown provider {provider!r}. Choose codex or claude.")
+        if provider not in PROVIDERS:
+            raise OrchestrateError(f"Unknown provider {provider!r}. Choose {', '.join(PROVIDERS)}.")
         if access not in ("read", "write"):
             raise OrchestrateError("Worktree access must be read or write.")
         if profile is not None and (not profile.strip() or "\0" in profile):

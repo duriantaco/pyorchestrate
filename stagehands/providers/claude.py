@@ -12,7 +12,7 @@ import shutil
 from uuid import UUID, uuid4
 
 from ..errors import HistoryUnavailable, OrchestrateError
-from .claude_permissions import HANDOFF_MCP_TOOL, PermissionBridge
+from .claude_permissions import PermissionBridge, READ_ONLY_COLLAB_MCP_TOOLS
 from .codex import NoticeHandler, RequestHandler
 
 
@@ -362,8 +362,12 @@ class Claude:
     async def _collect(
         self, args: list[str], prompt: str, params: dict, output: _Output,
     ) -> tuple[int, str]:
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=str(self.config_dir))
+        if self._label and "/" in self._label:
+            task_name, role_name = self._label.split("/", 1)
+            env.update(STAGEHANDS_SELECTOR=self._label, STAGEHANDS_TASK=task_name, STAGEHANDS_ROLE=role_name)
         process = await asyncio.create_subprocess_exec(
-            *args, cwd=self.cwd, env=dict(os.environ, CLAUDE_CONFIG_DIR=str(self.config_dir)),
+            *args, cwd=self.cwd, env=env,
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             start_new_session=True, limit=_MAX_FRAME,
         )
@@ -422,7 +426,7 @@ class Claude:
                 )
             if self.access == "read":
                 tools = frame.get("tools")
-                allowed_tools = _READ_TOOLS | ({HANDOFF_MCP_TOOL} if self.allow_handoff else set())
+                allowed_tools = _READ_TOOLS | (READ_ONLY_COLLAB_MCP_TOOLS if self.allow_handoff else set())
                 if not isinstance(tools, list) or any(
                     not isinstance(tool, str) or tool not in allowed_tools for tool in tools
                 ):

@@ -22,6 +22,7 @@ from .board_input import Cancelled as _Cancelled, edit as _input
 from .client import Client, RequestFailed
 from .errors import OrchestrateError
 from .notifications import NotificationTracker, notify as _notify
+from .providers import PROVIDERS, PROVIDER_MODELS
 from .review import review_summary
 from .runtime import home
 from .setup import ensure_tmux
@@ -160,19 +161,19 @@ class _Tmux:
             self.run("set-option", "-w", "-t", pane, option, value)
         self.run("select-pane", "-t", pane, "-T", "Orchestrator")
 
-    def tile(self, control: str, rows: list[dict], selected: int) -> dict[str, str]:
+    def tile(self, control: str, rows: list[dict], selected: int, *, max_panes: int = 6) -> dict[str, str]:
         current = self.run("list-panes", "-t", control, "-F", "#{pane_id}\t#{@stagehands-role}")
         for line in current.splitlines():
             pane, _, role = line.partition("\t")
             if role and pane != control:
                 self.run("kill-pane", "-t", pane)
-        if not rows:
+        if not rows or max_panes <= 0:
             return {}
         size = self.run("display-message", "-p", "-t", control, "#{window_width} #{window_height}")
         width, height = map(int, size.split())
         right = width - min(48, max(29, width * 34 // 100))
-        columns = min(3, len(rows), max(1, right // 34))
-        capacity = min(6, max(1, (height - 1) // 9) * columns)
+        columns = min(4, max_panes, len(rows), max(1, right // 30))
+        capacity = min(max_panes, max(1, (height - 1) // 8) * columns)
         start = min(max(0, selected // capacity * capacity), max(0, len(rows) - capacity))
         visible = rows[start:start + capacity]
         columns = min(columns, len(visible))
@@ -229,9 +230,21 @@ class _Tmux:
             raise OrchestrateError("Could not attach to the tmux workspace.")
 
 
-def board(task: str | None = None, *, detach: bool = False) -> None:
+def _resolve_max_panes(max_panes: int | None = None) -> int:
+    if max_panes is not None:
+        if max_panes < 0 or max_panes > 16:
+            raise OrchestrateError("Pane count must be between 0 and 16.")
+        return max_panes
+    raw = os.environ.get("STAGEHANDS_MAX_PANES", "").strip()
+    if raw.isdecimal():
+        return min(16, max(0, int(raw)))
+    return 6
+
+
+def board(task: str | None = None, *, detach: bool = False, max_panes: int | None = None) -> None:
     """Open, or reattach to, a persistent interactive workspace."""
     ensure_tmux(interactive=not detach)
+    resolved_panes = _resolve_max_panes(max_panes)
     if not detach and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise OrchestrateError("The terminal workspace needs a terminal. Use --detach to start it in the background.")
     state = home()
@@ -242,7 +255,8 @@ def board(task: str | None = None, *, detach: bool = False) -> None:
         try:
             pane = tmux.run(
                 "-f", os.devnull, "new-session", "-dP", "-F", "#{pane_id}", "-s", tmux.session, "-n", "workspace",
-                "-x", str(size.columns), "-y", str(size.lines), *tmux.shell("control", [task or ""]),
+                "-x", str(size.columns), "-y", str(size.lines),
+                *tmux.shell("control", [task or "", "--panes", str(resolved_panes)]),
             )
         except OrchestrateError:
             if tmux.session_id() is None:
@@ -332,6 +346,7 @@ _BOARD_HELP = (
     ("Z", "Delete the selected role or task (cleaning worktrees)"),
     ("L", "Link the selected role to a recipient"),
     ("H", "Send a handoff with an optional Git diff"),
+    ("Shift+S", "Broadcast one prompt to all visible roles"),
     ("Enter", "Focus the selected role's pane"),
     ("G", "Show the selected role's pane"),
     ("Q", "Detach from the workspace"),
@@ -605,11 +620,25 @@ def _controller_view(
     screen.refresh()
 
 
+def _choose_model(screen, provider: str, current: str | None = None) -> str | None:
+    presets = list(PROVIDER_MODELS.get(provider, ()))
+    if current and current not in presets:
+        presets.insert(0, current)
+    options = ["Provider default", *presets, "Custom model ID…"]
+    initial = current if current in options else "Provider default"
+    picked = _choose(screen, f"Model for {provider}", options, initial)
+    if picked == "Provider default":
+        return None
+    if picked == "Custom model ID…":
+        return _input(screen, f"Custom {provider} model identifier", current or "") or None
+    return picked
+
+
 def _new_role(screen, client: Client, task: str | None, rows: list[dict]):
     task = task or _input(screen, "Task name")
     selector = f"{task}/{_input(screen, 'Role name')}"
-    provider = _choose(screen, "Agent provider", ["codex", "claude"])
-    model = _input(screen, "Model identifier. Leave blank for provider default.") or None
+    provider = _choose(screen, "Agent provider", list(PROVIDERS))
+    model = _choose_model(screen, provider)
     assignment = _input(screen, "What should this role do?", multiline=True) or None
     choices = ["New worktree", "Repository checkout", "Registered worktree path"]
     peers = [row["selector"] for row in rows if row["task_label"] == task]
@@ -648,7 +677,7 @@ def _role_action(screen, client: Client, row: dict, key: int):
     selector = row["selector"]
     arguments = {"selector": selector}
     if key == ord("e"):
-        arguments["model"] = _input(screen, "Model identifier. Leave blank for default.", row.get("model") or "") or None
+        arguments["model"] = _choose_model(screen, row.get("provider", "codex"), row.get("model"))
         arguments["assignment"] = _input(screen, "Assignment", row.get("assignment") or "", multiline=True) or None
         operation, done = "role.configure", "Role settings saved."
     elif key == ord("w"):
@@ -784,7 +813,7 @@ def _approval_action(screen, client: Client, row: dict):
     return perform
 
 
-def _controller(screen, task: str | None) -> None:
+def _controller(screen, task: str | None, *, max_panes: int = 6) -> None:
     _style(screen)
     client = Client(home())
     tmux = _Tmux(client.state, task)
@@ -830,7 +859,7 @@ def _controller(screen, task: str | None) -> None:
                     if all_roles != tiled_roles and pane:
                         try:
                             focused = all_rows.index(rows[selected]) if rows else 0
-                            tiled = tmux.tile(pane, all_rows, focused)
+                            tiled = tmux.tile(pane, all_rows, focused, max_panes=max_panes)
                         except (OSError, OrchestrateError, ValueError) as exc:
                             message = str(exc)
                         tiled_roles = all_roles
@@ -972,7 +1001,7 @@ def _controller(screen, task: str | None) -> None:
                 selector = rows[selected]["selector"]
                 try:
                     if key == ord("g") or selector not in tiled:
-                        tiled = tmux.tile(pane, all_rows, all_rows.index(rows[selected]))
+                        tiled = tmux.tile(pane, all_rows, all_rows.index(rows[selected]), max_panes=max_panes)
                     if key != ord("g") and selector in tiled:
                         tmux.run("select-pane", "-t", tiled[selector])
                 except OrchestrateError as exc:
@@ -993,6 +1022,17 @@ def _controller(screen, task: str | None) -> None:
                     elif rows and key == ord("z"):
                         perform = _delete_action(screen, client, rows[selected])
                         action, message = workers.submit(perform), "Working…"
+                    elif rows and key == ord("S"):
+                        prompt = _input(screen, f"Broadcast prompt to {len(rows)} visible role(s)", multiline=True)
+                        if prompt:
+                            targets = [entry["selector"] for entry in rows]
+                            action = workers.submit(
+                                lambda: (
+                                    client.call("task.broadcast", {"selectors": targets, "text": prompt}),
+                                    f"Broadcast sent to {len(targets)} role(s).",
+                                )[1]
+                            )
+                            message = "Working…"
                     elif rows and key in map(ord, "eusdwc"):
                         perform = _role_action(screen, client, rows[selected], key)
                         action, message = workers.submit(perform), "Working…"
@@ -1169,10 +1209,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(prog="stagehands.terminal")
     parser.add_argument("mode", choices=("control", "role"))
     parser.add_argument("target")
+    parser.add_argument("--panes", type=int, default=None)
     arguments = parser.parse_args()
     try:
         if arguments.mode == "control":
-            curses.wrapper(_controller, arguments.target or None)
+            curses.wrapper(_controller, arguments.target or None, max_panes=_resolve_max_panes(arguments.panes))
         else:
             curses.wrapper(_role, arguments.target)
     except KeyboardInterrupt:

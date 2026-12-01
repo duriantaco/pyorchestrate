@@ -1,6 +1,6 @@
 # stagehands user guide
 
-Run Codex and Claude Code roles from one terminal board. Give each role a Git checkout and an assignment, then start it when you are ready. Use a handoff when one role needs to pass work to another.
+Run Codex, Claude Code, and Gemini CLI roles from one terminal board. Give each role a Git checkout and an assignment, then start it when you are ready. Use a handoff when one role needs to pass work to another.
 
 ## Quickstart
 
@@ -29,11 +29,16 @@ stagehands daemon start
 
 ### Open your first board
 
-For a quick single-agent task inside any local Git repository, run `quick` (auto-registering the repo if needed):
+For a quick single-agent task inside any local Git repository, run `quick` (auto-registering the repo if needed), or use `spawn` to pick a collaboration mode (`team`, `review`, `pipeline`, or `parallel`), number of tmux panes, providers (`codex`, `claude`, `gemini`), models, and prompt:
 
 ```sh
+stagehands spawn                                                                  # interactive wizard
+stagehands spawn --mode team --agents lead:claude:sonnet,rev:codex --start --board
+stagehands spawn --mode parallel --agents claude:sonnet,codex,gemini --prompt "Fix bug X" --start --board
 stagehands quick 'Fix checkout validation and run the tests.' --branch fix/checkout --board
 ```
+
+Use `stagehands board TASK --panes N` (or `STAGEHANDS_MAX_PANES=N`) to control how many role panes are tiled simultaneously (0–16, default 6). Managed agents can also spawn collaborating subagents dynamically (`stagehands_spawn_subagent` / `stagehands subagent`), route results to other agents (`handoff_to`), and relay multi-hop handoffs automatically (`STAGEHANDS_MAX_AUTO_HOPS`, default 8).
 
 For multi-repo or multi-agent workflows, the example below uses two existing Git clones, `./api` and `./web`. Run these commands from their parent directory, or replace the paths with the locations of your clones.
 
@@ -113,7 +118,7 @@ agents:
 ```
 
 - **`task`** names the board. Each key under **`agents`** names a role on that board.
-- **`provider`** selects `codex` or `claude`.
+- **`provider`** selects `codex`, `claude`, or `gemini`.
 - **`prompt`** and **`expected_outcome`** become the role's saved assignment. The outcome tells the agent what to produce. Check the actual result in the role output.
 - **`extra_repos`** optionally lists additional registered repos for a role. For example, set `repo: web` and `extra_repos: [api, docs]` under one agent to give it three sibling worktrees.
 - **`branch`** optionally sets a custom Git branch name for a new managed worktree (for example, `branch: feat/checkout-v2`).
