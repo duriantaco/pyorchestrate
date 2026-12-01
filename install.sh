@@ -69,7 +69,7 @@ fi
 if [ "${STAGEHANDS_EDITABLE:-0}" = "1" ] && [ -d "$INSTALL_SPEC" ]; then
     "$VENV_DIR/bin/python" -m pip install --upgrade --quiet -e "$INSTALL_SPEC"
 else
-    "$VENV_DIR/bin/python" -m pip install --upgrade --quiet "$INSTALL_SPEC"
+    "$VENV_DIR/bin/python" -m pip install --upgrade --force-reinstall --quiet "$INSTALL_SPEC"
 fi
 
 ln -sf "$VENV_DIR/bin/stagehands" "$BIN_DIR/stagehands"
