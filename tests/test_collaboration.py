@@ -19,7 +19,7 @@ from stagehands.providers.claude_permissions import (
     SPAWN_METHOD,
     TEAM_STATUS_METHOD,
 )
-from stagehands.terminal import _choose_model
+from stagehands.terminal import _choose_model, _display_assignment, _format_links
 
 
 def _git_init(repo: Path) -> None:
@@ -336,6 +336,18 @@ class SpawnModesAndModelPickerTests(unittest.TestCase):
             # Down once picks first preset ('sonnet')
             self.assertEqual(_choose_model(Screen([curses.KEY_DOWN, 10]), "claude"), "sonnet")
             self.assertEqual(_choose_model(Screen([curses.KEY_DOWN, 10]), "gemini"), "gemini-2.5-pro")
+
+    def test_format_links_collapses_bidirectional_routes_and_display_assignment_strips_footer(self):
+        links = [
+            {"source": "asdf/1", "target": "asdf/test", "wake_policy": "on-handoff"},
+            {"source": "asdf/test", "target": "asdf/1", "wake_policy": "on-handoff"},
+            {"source": "asdf/test", "target": "asdf/rev", "wake_policy": "manual"},
+        ]
+        self.assertEqual(_format_links(links), ["1 ↔ test  on-handoff", "test → rev  manual"])
+        self.assertEqual(
+            _display_assignment("Fix login bug.\n\n[Stagehands collaboration]\nYou are asdf/test..."),
+            "Fix login bug.",
+        )
 
 
 if __name__ == "__main__":

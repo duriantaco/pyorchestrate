@@ -323,6 +323,7 @@ def _actor(entry: dict) -> str:
 _ROLE_HELP = (
     ("U", "Start or resume the role"),
     ("S", "Send a prompt"),
+    ("H", "Send a handoff to another role in this task"),
     ("C", "Interrupt the active turn"),
     ("E", "Edit the role's model and assignment"),
     ("D", "Stop the role and keep its conversation"),
@@ -550,6 +551,38 @@ def _filter_rows(rows: list[dict], *, needs_only: bool = False, query: str = "")
     ]
 
 
+def _display_assignment(text: str | None) -> str:
+    if not text:
+        return ""
+    marker = "\n\n[Stagehands collaboration]\n"
+    if marker in text:
+        head = text.split(marker, 1)[0].strip()
+        if head:
+            return head
+    return text.strip()
+
+
+def _format_links(links: list[dict]) -> list[str]:
+    """Collapse matching bidirectional routes into 'A ↔ B  policy' for compact display."""
+    by_pair = {(link["source"], link["target"]): link for link in links}
+    seen: set[tuple[str, str]] = set()
+    rendered: list[str] = []
+    for link in links:
+        pair = (link["source"], link["target"])
+        if pair in seen:
+            continue
+        reverse = (link["target"], link["source"])
+        other = by_pair.get(reverse)
+        if other is not None and other["wake_policy"] == link["wake_policy"]:
+            seen.add(pair)
+            seen.add(reverse)
+            rendered.append(f"{_short(link['source'])} ↔ {_short(link['target'])}  {link['wake_policy']}")
+        else:
+            seen.add(pair)
+            rendered.append(f"{_short(link['source'])} → {_short(link['target'])}  {link['wake_policy']}")
+    return rendered
+
+
 def _controller_view(
     screen, task, rows, selected, links, inbox, tiled, message,
     *, needs_only=False, search_query="", notifications_on=True,
@@ -591,15 +624,20 @@ def _controller_view(
         if compact and row.get("activity"):
             y += 1
             _draw(screen, y, _activity_label(row["activity"]), color=_DIM)
-        for line in _wrap(row.get("assignment") or "No assignment. E to configure.", width - 3)[:stride]:
+        shown_assignment = _display_assignment(row.get("assignment")) or "No assignment. E to configure."
+        for line in _wrap(shown_assignment, width - 3)[:stride]:
             y += 1
             _draw(screen, y, line)
         y += stride
         _draw(screen, y, "LINKS", color=_CYAN, attrs=curses.A_BOLD)
-        for link in links[:stride] or [None]:
+        formatted_links = _format_links(links)
+        link_slots = max(stride, min(2, max(1, height - y - 7)))
+        for text in formatted_links[:link_slots] or [None]:
             y += 1
-            _draw(screen, y, f"{_short(link['source'])} → {_short(link['target'])}  {link['wake_policy']}"
-                  if link else "No links. L to configure.", color=_DIM if not link else 0)
+            _draw(screen, y, text if text else "No links. L to configure.", color=_DIM if not text else 0)
+        if len(formatted_links) > link_slots:
+            y += 1
+            _draw(screen, y, f"+{len(formatted_links) - link_slots} more", color=_DIM)
         y += stride
         _draw(screen, y, "HANDOFFS", color=_CYAN, attrs=curses.A_BOLD)
         for entry in inbox[:stride] or [None]:
@@ -614,9 +652,14 @@ def _controller_view(
     if rows and len(tiled) < len(rows):
         _draw(screen, height - 5, f"{len(tiled)} panes on this page   G show selected", color=_DIM)
     _draw(screen, height - 4, message, color=_AMBER)
-    _draw(screen, height - 3, "↑↓ select  P approve  N new  E edit  L link  M task  / find", color=_CYAN)
-    _draw(screen, height - 2, "U start  S prompt  C cancel  D stop  H handoff  O shell  V cli", color=_CYAN)
-    _draw(screen, height - 1, "? help  A activity  R review  B run  T needs  I usage  Z del", color=_CYAN)
+    if width < 58:
+        _draw(screen, height - 3, "↑↓ sel U up S send H handoff", color=_CYAN)
+        _draw(screen, height - 2, "N new E edit L link P approve", color=_CYAN)
+        _draw(screen, height - 1, "A act R diff B run Z del ? help", color=_CYAN)
+    else:
+        _draw(screen, height - 3, "↑↓ select  P approve  N new  E edit  L link  M task  / find", color=_CYAN)
+        _draw(screen, height - 2, "U start  S prompt  C cancel  D stop  H handoff  O shell  V cli", color=_CYAN)
+        _draw(screen, height - 1, "? help  A activity  R review  B run  T needs  I usage  Z del", color=_CYAN)
     screen.refresh()
 
 
@@ -707,6 +750,26 @@ def _role_action(screen, client: Client, row: dict, key: int):
         return done
 
     return perform
+
+
+def _handoff_action(screen, client: Client, row: dict, peers: list[str]):
+    if not peers:
+        raise OrchestrateError("No other roles in this task to hand off to.")
+    source = row["selector"]
+    target = _choose(screen, f"Recipient of {source}", peers)
+    arguments: dict = {
+        "source": source,
+        "target": target,
+        "message": _input(screen, f"Handoff message for {_short(target)}", multiline=True),
+    }
+    attach_diff = _choose(screen, "Attach source Git diff?", ["No", "Yes"]) == "Yes"
+    evidence: dict = {"diff": attach_diff}
+    if attach_diff and row.get("extra_repos"):
+        evidence["repo"] = _choose(
+            screen, "Repository for the attached diff", [row["repo"], *row["extra_repos"]],
+        )
+    arguments["evidence"] = evidence
+    return lambda: (client.call("handoff", arguments), f"Handoff sent to {_short(target)}.")[1]
 
 
 def _delete_action(screen, client: Client, row: dict):
@@ -1046,21 +1109,17 @@ def _controller(screen, task: str | None, *, max_panes: int = 6) -> None:
                             peer["selector"] for peer in all_rows
                             if peer["selector"] != source and peer["task_label"] == row["task_label"]
                         ]
-                        target = _choose(screen, f"Recipient of {source}", peers)
-                        arguments = {"source": source, "target": target}
                         if key == ord("l"):
-                            arguments["wake_policy"] = _choose(screen, "Wake policy", ["manual", "on-handoff"])
+                            target = _choose(screen, f"Recipient of {source}", peers)
+                            arguments = {
+                                "source": source,
+                                "target": target,
+                                "wake_policy": _choose(screen, "Wake policy", ["manual", "on-handoff"]),
+                            }
                             action = workers.submit(lambda: (client.call("link", arguments), "Handoff route saved.")[1])
                         else:
-                            arguments["message"] = _input(screen, f"Handoff message for {_short(target)}", multiline=True)
-                            attach_diff = _choose(screen, "Attach source Git diff?", ["No", "Yes"]) == "Yes"
-                            evidence = {"diff": attach_diff}
-                            if attach_diff and row.get("extra_repos"):
-                                evidence["repo"] = _choose(
-                                    screen, "Repository for the attached diff", [row["repo"], *row["extra_repos"]],
-                                )
-                            arguments["evidence"] = evidence
-                            action = workers.submit(lambda: (client.call("handoff", arguments), "Handoff sent.")[1])
+                            perform = _handoff_action(screen, client, row, peers)
+                            action = workers.submit(perform)
                         message = "Working…"
                 except _Cancelled:
                     pass
@@ -1121,8 +1180,9 @@ def _role_view(screen, row, inbox, transcript, scroll, message):
     _draw(screen, 0, f"{_short(row['selector'])}   {row['state'].upper()}", color=_CYAN, attrs=curses.A_BOLD)
     access = "   READ ONLY" if row.get("access") == "read" else ""
     _draw(screen, 1, f"{row['provider']}  /  {_model(row)}{access}", color=_DIM)
-    compact = height < 14
-    assignment = _wrap(row.get("assignment") or "No assignment", width - 3)[:1 if compact else 2]
+    compact = height < 16
+    shown_assignment = _display_assignment(row.get("assignment")) or "No assignment"
+    assignment = _wrap(shown_assignment, width - 3)[:1 if compact else 2]
     top = 2 if compact else 4
     if not compact:
         _draw(screen, 2, f"Repo  {row.get('repo') or '—'}   Wake  {row.get('activation') or 'manual'}", color=_DIM)
@@ -1142,7 +1202,7 @@ def _role_view(screen, row, inbox, transcript, scroll, message):
     for offset, (line, color) in enumerate(content[max(0, bottom - room):bottom]):
         _draw(screen, top + offset, line, color=color)
     _draw(screen, height - 2, message, color=_AMBER)
-    _draw(screen, height - 1, "? help  U start  S prompt  C cancel  D stop  ↑↓ scroll", color=_CYAN)
+    _draw(screen, height - 1, "? help  U start  S prompt  H handoff  C cancel  D stop", color=_CYAN)
     screen.refresh()
 
 
@@ -1195,6 +1255,19 @@ def _role(screen, selector: str) -> None:
                 scroll = min(scroll + 1, max(0, len(transcript.lines(screen.getmaxyx()[1] - 3)) - 1))
             elif key == curses.KEY_DOWN:
                 scroll = max(0, scroll - 1)
+            elif action is None and key == ord("h"):
+                try:
+                    task_label = row.get("task_label") or selector.split("/", 1)[0]
+                    peers = [
+                        peer["selector"] for peer in client.call("ps", {"task": task_label}, autostart=False)
+                        if peer["selector"] != selector
+                    ]
+                    perform = _handoff_action(screen, client, row, peers)
+                    action, message = workers.submit(perform), "Working…"
+                except _Cancelled:
+                    pass
+                except (OSError, OrchestrateError) as exc:
+                    message = str(exc)
             elif action is None and key in map(ord, "eusdwc"):
                 try:
                     perform = _role_action(screen, client, row, key)
