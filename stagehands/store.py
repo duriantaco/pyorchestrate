@@ -10,6 +10,7 @@ import sqlite3
 from uuid import uuid4
 
 from .errors import OrchestrateError
+from .lifecycle import DEFAULT_TIMEOUTS, copy_worktree_includes, load_repo_config, validate_timeout
 from .workspace import Workspace, _git, _git_path, _worktrees, prepare
 
 
@@ -163,6 +164,12 @@ _MIGRATIONS = (
     );
     """,
     "ALTER TABLE roles ADD COLUMN base_ref TEXT;\n",
+    """ALTER TABLE roles ADD COLUMN branch_name TEXT;
+    ALTER TABLE repository_commands ADD COLUMN teardown TEXT;
+    ALTER TABLE repository_commands ADD COLUMN setup_timeout INTEGER;
+    ALTER TABLE repository_commands ADD COLUMN run_timeout INTEGER;
+    ALTER TABLE repository_commands ADD COLUMN teardown_timeout INTEGER;
+    """,
 )
 
 _ROLE_SELECT = """
@@ -266,6 +273,19 @@ def _role_base_ref(value: str | None) -> str | None:
     return value
 
 
+def _role_branch_name(value: str | None) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or len(value) > 200 or (value and not value.isprintable()):
+        raise OrchestrateError("Enter a Git branch name or leave it empty for an automatic branch.")
+    value = value.strip()
+    if not value:
+        return None
+    if value.startswith("-") or "\0" in value or any(ch.isspace() for ch in value):
+        raise OrchestrateError("A Git branch name cannot contain whitespace or begin with a hyphen.")
+    return value
+
+
 class Store:
     def __init__(self, home: Path):
         self.home = home.expanduser().resolve()
@@ -357,33 +377,151 @@ class Store:
     def repos(self) -> list[dict]:
         return [dict(row) for row in self.db.execute("SELECT * FROM repositories ORDER BY alias")]
 
+    def find_repo_by_path(self, path: str | Path) -> dict | None:
+        resolved = Path(path).expanduser().resolve()
+        if not resolved.is_dir():
+            return None
+        try:
+            common = _git_path(resolved, "--git-common-dir")
+        except OrchestrateError:
+            return None
+        row = self.db.execute(
+            "SELECT * FROM repositories WHERE canonical_git_common_dir = ?", (str(common),)
+        ).fetchone()
+        return dict(row) if row is not None else None
+
+    def ensure_repo(self, path: str | Path, alias: str | None = None) -> dict:
+        """Return an already-registered repo for path, or register it automatically."""
+        resolved = Path(path).expanduser().resolve()
+        if not resolved.is_dir():
+            raise OrchestrateError(f"Repository directory is missing: {resolved}")
+        existing = self.find_repo_by_path(resolved)
+        if existing is not None:
+            if alias is not None and existing["alias"] != alias:
+                raise OrchestrateError(
+                    f"This Git repository is already registered as {existing['alias']!r}."
+                )
+            return existing
+        common = _git_path(resolved, "--git-common-dir")
+        bare = _git(resolved, "rev-parse", "--is-bare-repository").strip() == b"true"
+        checkout = common if bare else _git_path(resolved, "--show-toplevel")
+        if alias is not None:
+            return self.add_repo(alias, checkout)
+        raw = re.sub(r"[^A-Za-z0-9_-]+", "-", checkout.name).strip("-_") or "repo"
+        if not raw[0].isalnum():
+            raw = "r-" + raw
+        base_alias = raw[:56]
+        candidate = base_alias
+        taken = {row["alias"].casefold() for row in self.repos()}
+        suffix = 2
+        while candidate.casefold() in taken:
+            candidate = f"{base_alias}-{suffix}"
+            suffix += 1
+        return self.add_repo(candidate, checkout)
+
+    def remove_repo(self, alias: str) -> dict:
+        _check_label(alias, "repository alias")
+        with self.write():
+            row = self.db.execute("SELECT * FROM repositories WHERE alias = ?", (alias,)).fetchone()
+            if row is None:
+                raise OrchestrateError(f"Unknown repository: {alias}")
+            repo = dict(row)
+            bound_roles = [
+                r["selector"] for r in self.db.execute(
+                    """SELECT tasks.label || '/' || roles.name AS selector
+                    FROM roles JOIN tasks ON tasks.id = roles.task_id
+                    WHERE roles.repo_id = ?
+                    UNION
+                    SELECT tasks.label || '/' || roles.name AS selector
+                    FROM role_extra_repos
+                    JOIN roles ON roles.id = role_extra_repos.role_id
+                    JOIN tasks ON tasks.id = roles.task_id
+                    WHERE role_extra_repos.repo_id = ?
+                    ORDER BY selector""",
+                    (repo["id"], repo["id"]),
+                )
+            ]
+            if bound_roles:
+                raise OrchestrateError(
+                    f"Repository {alias!r} is still used by roles: {', '.join(bound_roles)}. "
+                    "Remove those roles or tasks first."
+                )
+            bound_worktrees = self.db.execute(
+                "SELECT COUNT(*) FROM task_worktrees WHERE repo_id = ?", (repo["id"],)
+            ).fetchone()[0]
+            if bound_worktrees:
+                raise OrchestrateError(
+                    f"Repository {alias!r} still has {bound_worktrees} recorded worktree(s). Delete their tasks first."
+                )
+            self.db.execute("DELETE FROM repository_commands WHERE repo_id = ?", (repo["id"],))
+            self.db.execute("DELETE FROM repositories WHERE id = ?", (repo["id"],))
+            self.event("repository.removed", payload={"id": repo["id"], "alias": alias})
+        return {"alias": alias, "id": repo["id"], "removed": True}
+
     def repo_commands(self, alias: str) -> dict:
         _check_label(alias, "repository alias")
         row = self.db.execute(
-            """SELECT repositories.alias, repository_commands.setup, repository_commands.run
+            """SELECT repositories.alias, repositories.path AS repo_path,
+                repository_commands.setup, repository_commands.run, repository_commands.teardown,
+                repository_commands.setup_timeout, repository_commands.run_timeout,
+                repository_commands.teardown_timeout
             FROM repositories LEFT JOIN repository_commands ON repositories.id = repository_commands.repo_id
             WHERE repositories.alias = ?""",
             (alias,),
         ).fetchone()
         if row is None:
             raise OrchestrateError(f"Unknown repository: {alias}")
-        return dict(row)
+        result = dict(row)
+        result.pop("repo_path", None)
+        return result
 
-    def configure_repo_commands(self, alias: str, *, setup=_UNSET, run=_UNSET) -> dict:
+    def _effective_repo_config(self, alias: str, repo_path: str) -> dict:
+        local = self.repo_commands(alias)
+        committed = load_repo_config(Path(repo_path)) if Path(repo_path).is_dir() else {}
+        effective = {"alias": alias}
+        for key in ("setup", "run", "teardown", "setup_timeout", "run_timeout", "teardown_timeout"):
+            effective[key] = local[key] if local[key] is not None else committed.get(key)
+        effective["worktree_include"] = committed.get("worktree_include", [])
+        return effective
+
+    def configure_repo_commands(
+        self,
+        alias: str,
+        *,
+        setup=_UNSET,
+        run=_UNSET,
+        teardown=_UNSET,
+        setup_timeout=_UNSET,
+        run_timeout=_UNSET,
+        teardown_timeout=_UNSET,
+    ) -> dict:
         with self.write():
             current = self.repo_commands(alias)
             commands = current.copy()
-            for action, value in (("setup", setup), ("run", run)):
+            for action, value in (("setup", setup), ("run", run), ("teardown", teardown)):
                 if value is _UNSET:
                     continue
                 if value is not None and (not isinstance(value, str) or "\0" in value or len(value) > 8192):
                     raise OrchestrateError(f"Workspace {action} must be a shell command of up to 8192 characters.")
                 commands[action] = value if value and value.strip() else None
+            for action, value in (
+                ("setup", setup_timeout), ("run", run_timeout), ("teardown", teardown_timeout)
+            ):
+                if value is _UNSET:
+                    continue
+                commands[f"{action}_timeout"] = validate_timeout(value, action)
             if commands != current:
                 self.db.execute(
-                    """INSERT INTO repository_commands (repo_id, setup, run)
-                    VALUES ((SELECT id FROM repositories WHERE alias = :alias), :setup, :run)
-                    ON CONFLICT(repo_id) DO UPDATE SET setup=excluded.setup, run=excluded.run""",
+                    """INSERT INTO repository_commands
+                        (repo_id, setup, run, teardown, setup_timeout, run_timeout, teardown_timeout)
+                    VALUES (
+                        (SELECT id FROM repositories WHERE alias = :alias),
+                        :setup, :run, :teardown, :setup_timeout, :run_timeout, :teardown_timeout
+                    )
+                    ON CONFLICT(repo_id) DO UPDATE SET
+                        setup=excluded.setup, run=excluded.run, teardown=excluded.teardown,
+                        setup_timeout=excluded.setup_timeout, run_timeout=excluded.run_timeout,
+                        teardown_timeout=excluded.teardown_timeout""",
                     commands,
                 )
                 if current["setup"] and commands["setup"] is None:
@@ -393,7 +531,10 @@ class Store:
                         (alias,),
                     )
                 self.event("repository.commands_configured", payload={
-                    "alias": alias, "setup": commands["setup"] is not None, "run": commands["run"] is not None,
+                    "alias": alias,
+                    "setup": commands["setup"] is not None,
+                    "run": commands["run"] is not None,
+                    "teardown": commands["teardown"] is not None,
                 })
         return commands
 
@@ -459,10 +600,12 @@ class Store:
         model: str | None = None,
         extra_repos: list[str] | None = None,
         base_ref: str | None = None,
+        branch_name: str | None = None,
     ) -> dict:
         assignment = _role_assignment(assignment)
         model = _role_model(model)
         base_ref = _role_base_ref(base_ref)
+        branch_name = _role_branch_name(branch_name)
         task_label, name = _split_role(selector)
         task = self.db.execute("SELECT * FROM tasks WHERE label = ?", (task_label,)).fetchone()
         if task is None:
@@ -473,6 +616,8 @@ class Store:
         binding = self._role_binding(task_id, provider, repo, profile, checkout_of, access, worktree)
         if base_ref is not None and binding["checkout_mode"] != "new":
             raise OrchestrateError("A pinned base revision requires a new managed worktree.")
+        if branch_name is not None and binding["checkout_mode"] != "new":
+            raise OrchestrateError("A custom branch name requires a new managed worktree.")
         extras = self._extra_repositories(binding, extra_repos)
         role_id = str(uuid4())
         with self.write():
@@ -480,11 +625,11 @@ class Store:
                 self.db.execute(
                     """INSERT INTO roles
                     (id, task_id, name, provider, profile, repo_id, checkout_mode,
-                     checkout_path, checkout_role_id, access, assignment, model, base_ref)
+                     checkout_path, checkout_role_id, access, assignment, model, base_ref, branch_name)
                     VALUES (:id, :task_id, :name, :provider, :profile, :repo_id, :checkout_mode,
-                            :checkout_path, :checkout_role_id, :access, :assignment, :model, :base_ref)""",
+                            :checkout_path, :checkout_role_id, :access, :assignment, :model, :base_ref, :branch_name)""",
                     {**binding, "id": role_id, "task_id": task_id, "name": name,
-                     "assignment": assignment, "model": model, "base_ref": base_ref},
+                     "assignment": assignment, "model": model, "base_ref": base_ref, "branch_name": branch_name},
                 )
             except sqlite3.IntegrityError as error:
                 raise OrchestrateError(f"Role already exists: {selector}") from error
@@ -596,6 +741,7 @@ class Store:
         worktree: str | None = None,
         extra_repos: list[str] | None = None,
         base_ref=_UNSET,
+        branch_name=_UNSET,
     ) -> dict:
         role = self.role(selector)
         if role["active_session_id"] or self.worktree(role["id"]):
@@ -612,8 +758,11 @@ class Store:
             worktree if worktree is not None else "new",
         )
         resolved_base = role.get("base_ref") if base_ref is _UNSET else _role_base_ref(base_ref)
+        resolved_branch = role.get("branch_name") if branch_name is _UNSET else _role_branch_name(branch_name)
         if resolved_base is not None and binding["checkout_mode"] != "new":
             raise OrchestrateError("A pinned base revision requires a new managed worktree.")
+        if resolved_branch is not None and binding["checkout_mode"] != "new":
+            raise OrchestrateError("A custom branch name requires a new managed worktree.")
         extras = self._extra_repositories(binding, role["extra_repos"] if extra_repos is None else extra_repos)
         parent = binding["checkout_role_id"]
         while parent is not None:
@@ -630,8 +779,9 @@ class Store:
             self.db.execute(
                 """UPDATE roles SET provider = :provider, profile = :profile, repo_id = :repo_id,
                     checkout_mode = :checkout_mode, checkout_path = :checkout_path,
-                    checkout_role_id = :checkout_role_id, access = :access, base_ref = :base_ref WHERE id = :id""",
-                {**binding, "base_ref": resolved_base, "id": role["id"]},
+                    checkout_role_id = :checkout_role_id, access = :access, base_ref = :base_ref,
+                    branch_name = :branch_name WHERE id = :id""",
+                {**binding, "base_ref": resolved_base, "branch_name": resolved_branch, "id": role["id"]},
             )
             self.db.execute("DELETE FROM role_extra_repos WHERE role_id = ?", (role["id"],))
             self._save_extra_repositories(role["id"], extras)
@@ -723,17 +873,30 @@ class Store:
         if worktree["provisioned"]:
             self._verify_checkout(str(repo), path)
             return
+        created = False
         if path not in _worktrees(repo):
             Workspace(repo=repo, path=path, branch=worktree["branch"], base=worktree["base_ref"]).create(
                 reuse_branch=True,
             )
+            created = True
         self._verify_checkout(str(repo), path)
+        copied: list[str] = []
+        if created and worktree["managed"]:
+            committed = load_repo_config(repo) if repo.is_dir() else {}
+            copied = copy_worktree_includes(
+                repo, path, extra_patterns=committed.get("worktree_include", ()),
+            )
         with self.write():
             self.db.execute("UPDATE task_worktrees SET provisioned = 1 WHERE id = ?", (worktree["id"],))
             self.event(
                 "worktree.created", task_id=role["task_id"],
                 payload={"id": worktree["id"], "path": str(path)},
             )
+            if copied:
+                self.event(
+                    "workspace.files_copied", task_id=role["task_id"],
+                    payload={"worktree_id": worktree["id"], "files": copied},
+                )
         worktree["provisioned"] = 1
 
     def worktrees(self, role_id: str) -> list[dict]:
@@ -747,12 +910,15 @@ class Store:
             _WORKTREE_SELECT + f" AND {condition}", (role_id, *params),
         ).fetchone())
 
-    def workspace_command(self, worktree: dict, action: str) -> str | None:
-        if action not in ("setup", "run"):
+    def _workspace_command_row(self, worktree: dict, action: str) -> tuple[sqlite3.Row, dict]:
+        if action not in ("setup", "run", "teardown"):
             raise OrchestrateError(f"Unknown workspace action: {action}")
         row = self.db.execute(
-            """SELECT task_worktrees.*, repositories.path AS repo_path, tasks.lifecycle,
-                repository_commands.setup, repository_commands.run
+            """SELECT task_worktrees.*, repositories.alias AS repo_alias, repositories.path AS repo_path,
+                tasks.lifecycle,
+                repository_commands.setup, repository_commands.run, repository_commands.teardown,
+                repository_commands.setup_timeout, repository_commands.run_timeout,
+                repository_commands.teardown_timeout
             FROM task_worktrees JOIN repositories ON task_worktrees.repo_id = repositories.id
             JOIN tasks ON tasks.id = task_worktrees.task_id
             LEFT JOIN repository_commands ON repositories.id = repository_commands.repo_id
@@ -761,13 +927,25 @@ class Store:
         ).fetchone()
         if row is None or not row["provisioned"] or row["path"] != worktree["path"]:
             raise OrchestrateError("The workspace must be provisioned before running commands.")
-        if row["lifecycle"] == "archived":
+        if action != "teardown" and row["lifecycle"] == "archived":
             raise OrchestrateError("Restore the archived task before running workspace commands.")
+        committed = load_repo_config(Path(row["repo_path"])) if Path(row["repo_path"]).is_dir() else {}
+        return row, committed
+
+    def workspace_command(self, worktree: dict, action: str) -> str | None:
+        row, committed = self._workspace_command_row(worktree, action)
         if action == "setup" and not row["setup_pending"]:
             return None
-        if command := row[action]:
+        command = row[action] if row[action] is not None else committed.get(action)
+        if command:
             self._verify_checkout(row["repo_path"], Path(row["path"]))
         return command
+
+    def workspace_timeout(self, worktree: dict, action: str) -> float:
+        row, committed = self._workspace_command_row(worktree, action)
+        key = f"{action}_timeout"
+        value = row[key] if row[key] is not None else committed.get(key)
+        return float(value if value is not None else DEFAULT_TIMEOUTS[action])
 
     def mark_workspace_setup_complete(self, worktree_id: str) -> None:
         with self.write():
@@ -841,15 +1019,18 @@ class Store:
             base_ref = _git(path, "rev-parse", "HEAD").decode("ascii").strip()
             worktree = _record(row)
         else:
-            prepared = prepare(repo, self.home, worktree_id, role["selector"], base=role.get("base_ref"), in_place=False)
-            path, base_ref = prepared.path, prepared.base
-            branch = f"stagehands/{role['selector']}-{worktree_id}"
+            prepared = prepare(
+                repo, self.home, worktree_id, role["selector"],
+                base=role.get("base_ref"), in_place=False, branch_name=role.get("branch_name"),
+            )
+            path, base_ref, branch = prepared.path, prepared.base, prepared.branch
             managed, provisioned = 1, 0
             worktree = None
 
         with self.db:
             if worktree is None:
-                setup_pending = int(bool(managed and self.repo_commands(role["repo"])["setup"]))
+                effective = self._effective_repo_config(role["repo"], role["repo_path"])
+                setup_pending = int(bool(managed and effective["setup"]))
                 worktree = {
                     "id": worktree_id, "task_id": role["task_id"], "repo_id": role["repo_id"],
                     "path": str(path), "branch": branch, "base_ref": base_ref,
@@ -868,12 +1049,17 @@ class Store:
             repository = self.db.execute("SELECT * FROM repositories WHERE alias = ?", (alias,)).fetchone()
             worktree_id = str(uuid4())
             base = role.get("base_ref") if index == 0 else None
-            prepared = prepare(Path(repository["path"]), self.home, worktree_id, role["selector"], base=base, in_place=False)
+            branch_override = role.get("branch_name") or f"stagehands/{role['selector']}-{role['id']}"
+            prepared = prepare(
+                Path(repository["path"]), self.home, worktree_id, role["selector"],
+                base=base, in_place=False, branch_name=branch_override,
+            )
+            effective = self._effective_repo_config(alias, repository["path"])
             worktrees.append({
                 "id": worktree_id, "task_id": role["task_id"], "repo_id": repository["id"],
-                "path": str(root / alias), "branch": f"stagehands/{role['selector']}-{role['id']}",
+                "path": str(root / alias), "branch": prepared.branch,
                 "base_ref": prepared.base, "managed": 1, "provisioned": 0,
-                "setup_pending": int(bool(self.repo_commands(alias)["setup"])),
+                "setup_pending": int(bool(effective["setup"])),
             })
         with self.write():
             for index, tree in enumerate(worktrees):
@@ -882,6 +1068,149 @@ class Store:
                     "INSERT INTO role_worktrees (role_id, worktree_id, access, is_primary) VALUES (?, ?, ?, ?)",
                     (role["id"], tree["id"], role["access"], int(index == 0)),
                 )
+
+    def exclusive_managed_worktrees(self, role_id: str) -> list[dict]:
+        """Return managed worktrees referenced only by this role."""
+        return [dict(row) for row in self.db.execute(
+            """SELECT task_worktrees.*, repositories.alias AS repo, repositories.path AS repo_path
+            FROM task_worktrees
+            JOIN role_worktrees ON task_worktrees.id = role_worktrees.worktree_id
+            JOIN repositories ON repositories.id = task_worktrees.repo_id
+            WHERE role_worktrees.role_id = ? AND task_worktrees.managed = 1
+              AND NOT EXISTS (
+                  SELECT 1 FROM role_worktrees other
+                  WHERE other.worktree_id = task_worktrees.id AND other.role_id != ?
+              )""",
+            (role_id, role_id),
+        )]
+
+    def task_managed_worktrees(self, task_id: str) -> list[dict]:
+        """Return all managed worktrees belonging to a task."""
+        return [dict(row) for row in self.db.execute(
+            """SELECT task_worktrees.*, repositories.alias AS repo, repositories.path AS repo_path
+            FROM task_worktrees
+            JOIN repositories ON repositories.id = task_worktrees.repo_id
+            WHERE task_worktrees.task_id = ? AND task_worktrees.managed = 1""",
+            (task_id,),
+        )]
+
+    def delete_role_records(self, role_id: str) -> dict:
+        role = self._role_by_id(role_id)
+        dependents = [
+            r["selector"] for r in self.db.execute(
+                """SELECT tasks.label || '/' || roles.name AS selector
+                FROM roles JOIN tasks ON tasks.id = roles.task_id
+                WHERE roles.checkout_role_id = ? ORDER BY selector""",
+                (role_id,),
+            )
+        ]
+        if dependents:
+            raise OrchestrateError(
+                f"Cannot remove {role['selector']} while other roles share its checkout: "
+                f"{', '.join(dependents)}. Remove them first."
+            )
+        session_ids = [
+            row["id"] for row in self.db.execute("SELECT id FROM sessions WHERE role_id = ?", (role_id,))
+        ]
+        link_ids = [
+            row["id"] for row in self.db.execute(
+                "SELECT id FROM links WHERE source_role_id = ? OR target_role_id = ?", (role_id, role_id)
+            )
+        ]
+        exclusive_wt_ids = [row["id"] for row in self.exclusive_managed_worktrees(role_id)]
+        with self.write():
+            self.db.execute("UPDATE roles SET active_session_id = NULL WHERE id = ?", (role_id,))
+            if session_ids:
+                placeholders = ",".join("?" for _ in session_ids)
+                self.db.execute(
+                    f"UPDATE events SET session_id = NULL, turn_id = NULL WHERE session_id IN ({placeholders})",
+                    session_ids,
+                )
+                self.db.execute(
+                    f"UPDATE turns SET handoff_id = NULL WHERE session_id IN ({placeholders})",
+                    session_ids,
+                )
+                self.db.execute(
+                    f"DELETE FROM turns WHERE session_id IN ({placeholders})",
+                    session_ids,
+                )
+                self.db.execute(
+                    f"DELETE FROM handoffs WHERE source_session_id IN ({placeholders}) "
+                    f"OR target_session_id IN ({placeholders})",
+                    [*session_ids, *session_ids],
+                )
+            if link_ids:
+                placeholders = ",".join("?" for _ in link_ids)
+                self.db.execute(
+                    f"UPDATE turns SET handoff_id = NULL WHERE handoff_id IN "
+                    f"(SELECT id FROM handoffs WHERE link_id IN ({placeholders}))",
+                    link_ids,
+                )
+                self.db.execute(f"DELETE FROM handoffs WHERE link_id IN ({placeholders})", link_ids)
+                self.db.execute(f"DELETE FROM links WHERE id IN ({placeholders})", link_ids)
+            self.db.execute(
+                "UPDATE turns SET handoff_id = NULL WHERE handoff_id IN "
+                "(SELECT id FROM handoffs WHERE target_role_id = ?)",
+                (role_id,),
+            )
+            self.db.execute("DELETE FROM handoffs WHERE target_role_id = ?", (role_id,))
+            self.db.execute("DELETE FROM role_worktrees WHERE role_id = ?", (role_id,))
+            self.db.execute("DELETE FROM role_extra_repos WHERE role_id = ?", (role_id,))
+            self.db.execute("DELETE FROM sessions WHERE role_id = ?", (role_id,))
+            self.db.execute("DELETE FROM roles WHERE id = ?", (role_id,))
+            for wt_id in exclusive_wt_ids:
+                self.db.execute("DELETE FROM task_worktrees WHERE id = ?", (wt_id,))
+            self.db.execute(
+                "DELETE FROM task_worktrees WHERE task_id = ? AND id NOT IN (SELECT worktree_id FROM role_worktrees)",
+                (role["task_id"],),
+            )
+            self.event(
+                "role.removed", task_id=role["task_id"],
+                payload={"id": role_id, "selector": role["selector"]},
+            )
+        return role
+
+    def delete_task_records(self, label: str) -> dict:
+        task = self.task(label)
+        task_id = task["id"]
+        role_ids = [
+            row["id"] for row in self.db.execute("SELECT id FROM roles WHERE task_id = ?", (task_id,))
+        ]
+        session_ids = [
+            row["id"] for row in self.db.execute(
+                "SELECT s.id FROM sessions s JOIN roles r ON r.id = s.role_id WHERE r.task_id = ?",
+                (task_id,),
+            )
+        ]
+        with self.write():
+            self.db.execute(
+                "UPDATE events SET task_id = NULL, session_id = NULL, turn_id = NULL WHERE task_id = ?",
+                (task_id,),
+            )
+            if session_ids:
+                placeholders = ",".join("?" for _ in session_ids)
+                self.db.execute(
+                    f"UPDATE events SET session_id = NULL, turn_id = NULL WHERE session_id IN ({placeholders})",
+                    session_ids,
+                )
+            self.db.execute("UPDATE roles SET active_session_id = NULL, checkout_role_id = NULL WHERE task_id = ?", (task_id,))
+            if session_ids:
+                placeholders = ",".join("?" for _ in session_ids)
+                self.db.execute(f"DELETE FROM turns WHERE session_id IN ({placeholders})", session_ids)
+            self.db.execute(
+                "DELETE FROM handoffs WHERE link_id IN (SELECT id FROM links WHERE task_id = ?)", (task_id,)
+            )
+            self.db.execute("DELETE FROM links WHERE task_id = ?", (task_id,))
+            if role_ids:
+                placeholders = ",".join("?" for _ in role_ids)
+                self.db.execute(f"DELETE FROM role_worktrees WHERE role_id IN ({placeholders})", role_ids)
+                self.db.execute(f"DELETE FROM role_extra_repos WHERE role_id IN ({placeholders})", role_ids)
+                self.db.execute(f"DELETE FROM sessions WHERE role_id IN ({placeholders})", role_ids)
+            self.db.execute("DELETE FROM roles WHERE task_id = ?", (task_id,))
+            self.db.execute("DELETE FROM task_worktrees WHERE task_id = ?", (task_id,))
+            self.db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+            self.event("task.deleted", payload={"id": task_id, "label": label})
+        return task
 
     def _insert_worktree(self, worktree: dict) -> None:
         self.db.execute(

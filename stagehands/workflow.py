@@ -22,6 +22,7 @@ class WorkflowAgent:
     checkout_of: str | None = None
     model: str | None = None
     base: str | None = None
+    branch: str | None = None
 
     @property
     def assignment(self) -> str:
@@ -53,6 +54,7 @@ class Workflow:
                     **({"checkout_of": agent.checkout_of} if agent.checkout_of is not None else {}),
                     **({"model": agent.model} if agent.model is not None else {}),
                     **({"base": agent.base} if agent.base is not None else {}),
+                    **({"branch": agent.branch} if agent.branch is not None else {}),
                 }
                 for agent in self.agents
             },
@@ -79,7 +81,7 @@ def _text(value: object, field: str) -> str:
 
 def parse_workflow(data: object, *, repo: str | None = None) -> Workflow:
     """Validate manifest data from YAML or the local daemon protocol."""
-    from .store import _check_label, _role_assignment, _role_base_ref, _role_model
+    from .store import _check_label, _role_assignment, _role_base_ref, _role_branch_name, _role_model
 
     manifest = _mapping(data, {"task", "repo", "agents", "handoffs"}, "workflow")
     task = manifest.get("task")
@@ -99,7 +101,7 @@ def parse_workflow(data: object, *, repo: str | None = None) -> Workflow:
         entry = _mapping(
             entry,
             {"provider", "repo", "prompt", "expected_outcome", "extra_repos",
-             "access", "checkout_of", "model", "base"},
+             "access", "checkout_of", "model", "base", "branch"},
             field,
         )
         provider = entry.get("provider")
@@ -117,6 +119,7 @@ def parse_workflow(data: object, *, repo: str | None = None) -> Workflow:
                 raise OrchestrateError(f"{field}.checkout_of cannot reference itself.")
         model = _role_model(entry.get("model"))
         base = _role_base_ref(entry.get("base"))
+        branch = _role_branch_name(entry.get("branch"))
         extra_repos = entry.get("extra_repos", [])
         if not isinstance(extra_repos, list):
             raise OrchestrateError(f"{field}.extra_repos must be a list of repository aliases.")
@@ -127,6 +130,8 @@ def parse_workflow(data: object, *, repo: str | None = None) -> Workflow:
                 raise OrchestrateError(f"{field}.extra_repos cannot be combined with checkout_of.")
             if base is not None:
                 raise OrchestrateError(f"{field}.base cannot be combined with checkout_of.")
+            if branch is not None:
+                raise OrchestrateError(f"{field}.branch cannot be combined with checkout_of.")
         raw_agents[name] = {
             "provider": provider,
             "explicit_repo": entry.get("repo"),
@@ -137,6 +142,7 @@ def parse_workflow(data: object, *, repo: str | None = None) -> Workflow:
             "checkout_of": checkout_of,
             "model": model,
             "base": base,
+            "branch": branch,
         }
 
     # Validate checkout_of graph (no cycles, no sharing from multi-repo or read->write escalation)
@@ -188,7 +194,7 @@ def parse_workflow(data: object, *, repo: str | None = None) -> Workflow:
         agent = WorkflowAgent(
             name, info["provider"], agent_repo, info["prompt"], info["expected_outcome"],
             info["extra_repos"], access=info["access"], checkout_of=info["checkout_of"],
-            model=info["model"], base=info["base"],
+            model=info["model"], base=info["base"], branch=info["branch"],
         )
         try:
             _role_assignment(agent.assignment)

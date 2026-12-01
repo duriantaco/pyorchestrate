@@ -109,9 +109,39 @@ class Workspace:
                     "Commit, stash, or move them before removing the session."
                 )
 
-    def remove(self) -> None:
+    def remove(self, *, force: bool = False, delete_branch: bool = False) -> bool:
+        """Remove a managed Git worktree and optionally delete its branch.
+
+        Returns True when the branch was deleted.
+        """
         if self._registered_for_removal():
-            _git(self.repo, "worktree", "remove", "--", str(self.path))
+            if not force:
+                self.check_removable()
+                _git(self.repo, "worktree", "remove", "--", str(self.path))
+            else:
+                _git(self.repo, "worktree", "remove", "--force", "--", str(self.path))
+        elif self.branch is not None and self.path.exists():
+            if not force:
+                raise OrchestrateError(f"Directory is not a registered worktree: {self.path}")
+            _git(self.repo, "worktree", "prune")
+        else:
+            if self.branch is not None:
+                _git(self.repo, "worktree", "prune")
+
+        if not delete_branch or self.branch is None:
+            return False
+        ref = f"refs/heads/{self.branch}"
+        existing = _git(self.repo, "for-each-ref", "--format=%(refname)", ref).splitlines()
+        if ref.encode() not in existing:
+            return False
+        flag = "-D" if force else "-d"
+        try:
+            _git(self.repo, "branch", flag, "--", self.branch)
+            return True
+        except OrchestrateError:
+            if force:
+                raise
+            return False
 
     def _registered(self) -> bool:
         return self.path in _worktrees(self.repo)[1:]
@@ -139,7 +169,14 @@ class Workspace:
 
 
 def prepare(
-    repo: Path, home: Path, session_id: str, name: str, base: str | None, in_place: bool
+    repo: Path,
+    home: Path,
+    session_id: str,
+    name: str,
+    base: str | None,
+    in_place: bool,
+    *,
+    branch_name: str | None = None,
 ) -> Workspace:
     source = repo.expanduser().resolve()
     if not source.is_dir():
@@ -147,6 +184,8 @@ def prepare(
     if in_place:
         if base is not None:
             raise OrchestrateError("--base requires a Git worktree.")
+        if branch_name is not None:
+            raise OrchestrateError("--branch requires a Git worktree.")
         return Workspace(repo=source, path=source, branch=None, base=None)
 
     try:
@@ -162,8 +201,11 @@ def prepare(
     except OrchestrateError as error:
         raise OrchestrateError(f"Cannot resolve {revision!r} to a commit in {source}.") from error
 
-    branch = f"stagehands/{name}-{session_id}"
-    _git(source, "check-ref-format", f"refs/heads/{branch}")
+    branch = branch_name if branch_name is not None else f"stagehands/{name}-{session_id}"
+    try:
+        _git(source, "check-ref-format", f"refs/heads/{branch}")
+    except OrchestrateError as error:
+        raise OrchestrateError(f"Invalid Git branch name {branch!r}.") from error
     return Workspace(
         repo=projects[0].resolve(),
         path=home.expanduser().resolve() / "worktrees" / session_id,

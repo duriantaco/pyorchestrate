@@ -21,6 +21,7 @@ from .activity import ActivityEntry, format_elapsed
 from .board_input import Cancelled as _Cancelled, edit as _input
 from .client import Client, RequestFailed
 from .errors import OrchestrateError
+from .notifications import NotificationTracker, notify as _notify
 from .review import review_summary
 from .runtime import home
 from .usage import usage_summary
@@ -201,6 +202,19 @@ class _Tmux:
                 pane = split(row, pane, "-v", 100 * (remaining - 1) // remaining)
         return panes
 
+    def open_window(self, pane: str, title: str, cwd: Path, command: str | None = None) -> None:
+        session = self.run("display-message", "-p", "-t", pane, "#{session_id}")
+        directory = str(cwd).replace("#", "##")
+        args = ["new-window", "-t", session, "-n", title[:24], "-c", directory]
+        if command:
+            args.extend(("--", "/bin/sh", "-c", command))
+        self.run(*args)
+
+    def set_task_header(self, pane: str, task: str | None) -> None:
+        session = self.run("display-message", "-p", "-t", pane, "#{session_id}", required=False)
+        if session:
+            self.run("set-option", "-t", session, "status-left", f" stagehands  /  {task or 'all tasks'} ", required=False)
+
     def attach(self, session: str) -> None:
         args = [*self.prefix, "attach-session", "-t", session]
         env = os.environ.copy()
@@ -295,19 +309,27 @@ def _actor(entry: dict) -> str:
 _ROLE_HELP = (
     ("U", "Start or resume the role"),
     ("S", "Send a prompt"),
+    ("C", "Interrupt the active turn"),
     ("E", "Edit the role's model and assignment"),
     ("D", "Stop the role and keep its conversation"),
     ("W", "Set when the role can wake"),
 )
 _BOARD_HELP = (
     ("↑ ↓", "Select a role (or use J and K)"),
-    ("N", "Create a role and choose its repo or shared checkout"),
+    ("N", "Create a role (with optional custom branch or shared checkout)"),
     ("A", "Open Activity for the selected role"),
     ("P", "Review and decide the selected role's pending approvals"),
     ("R", "Review the selected role's diff and load PR checks"),
+    ("B / !", "Run the repository's saved test/run command"),
+    ("O", "Open a companion shell in the role's worktree"),
+    ("V", "Release and open the native CLI in a new tmux window"),
     ("T", "Toggle the Needs you filter"),
+    ("/", "Search and filter roles by name, repo, provider, or state"),
+    ("M / Tab", "Switch task view (all tasks or a single task)"),
     ("I", "Show the selected role's usage and account allowance"),
+    ("F", "Mute or unmute desktop and terminal notifications"),
     ("X", "Archive the selected task and keep its worktrees"),
+    ("Z", "Delete the selected role or task (cleaning worktrees)"),
     ("L", "Link the selected role to a recipient"),
     ("H", "Send a handoff with an optional Git diff"),
     ("Enter", "Focus the selected role's pane"),
@@ -442,12 +464,90 @@ def _operator_panel(
             offset = 0 if key == curses.KEY_HOME else maximum
 
 
-def _controller_view(screen, task, rows, selected, links, inbox, tiled, message, *, needs_only=False):
+def _run_panel(
+    screen, client: Client, workers: ThreadPoolExecutor, selector: str, *, repo: str | None = None,
+) -> None:
+    request = {"selector": selector}
+    if repo is not None:
+        request["repo"] = repo
+    loading = workers.submit(client.call, "role.run", request, autostart=False)
+    result = None
+    lines: list[tuple[str, int]] = []
+    error, offset, last_width = "", 0, 0
+    while True:
+        if loading is not None and loading.done():
+            try:
+                result = loading.result()
+                error = ""
+            except (OSError, OrchestrateError) as exc:
+                result, error = None, str(exc)
+            loading, last_width = None, 0
+        height, width = screen.getmaxyx()
+        content_width = max(1, width - 2)
+        visible = max(1, height - 4)
+        if width != last_width:
+            if result is not None:
+                status = "Timed out" if result.get("timed_out") else f"Exit code {result.get('exit_code')}"
+                status_color = _GREEN if result.get("exit_code") == 0 else _AMBER
+                lines = [(status, status_color), ("", 0)]
+                output = result.get("output") or "(no output)"
+                for line in _clean(output).expandtabs(4).splitlines():
+                    lines.extend((line[i:i + content_width], 0) for i in range(0, max(1, len(line)), content_width))
+            else:
+                lines = [(line, _AMBER if error else _DIM) for line in _wrap(error or "Running command…", content_width)]
+            last_width = width
+        maximum = max(0, len(lines) - visible)
+        offset = min(offset, maximum)
+        screen.erase()
+        _draw(screen, 0, "stagehands / Run", color=_CYAN, attrs=curses.A_BOLD)
+        _draw(screen, 1, f"{selector}  /  {repo}" if repo is not None else selector, color=_DIM)
+        for y, (line, color) in enumerate(lines[offset:offset + visible], start=3):
+            _draw(screen, y, line, color=color)
+        _draw(screen, height - 1, "↑↓ scroll   R re-run   Esc back", color=_CYAN)
+        screen.refresh()
+        key = screen.getch()
+        if key in (27, ord("q")):
+            if loading is not None:
+                loading.cancel()
+            return
+        if key == ord("r") and loading is None:
+            loading = workers.submit(client.call, "role.run", dict(request), autostart=False)
+            result, error, last_width, offset = None, "", 0, 0
+        elif key in (curses.KEY_DOWN, ord("j"), curses.KEY_NPAGE):
+            offset += visible if key == curses.KEY_NPAGE else 1
+        elif key in (curses.KEY_UP, ord("k"), curses.KEY_PPAGE):
+            offset = max(0, offset - (visible if key == curses.KEY_PPAGE else 1))
+        elif key in (curses.KEY_HOME, curses.KEY_END):
+            offset = 0 if key == curses.KEY_HOME else maximum
+
+
+def _filter_rows(rows: list[dict], *, needs_only: bool = False, query: str = "") -> list[dict]:
+    filtered = [row for row in rows if row.get("attention")] if needs_only else list(rows)
+    needle = query.strip().casefold()
+    if not needle:
+        return filtered
+    return [
+        row for row in filtered
+        if needle in " ".join(
+            str(row.get(field) or "")
+            for field in ("selector", "repo", "provider", "model", "state", "attention")
+        ).casefold()
+    ]
+
+
+def _controller_view(
+    screen, task, rows, selected, links, inbox, tiled, message,
+    *, needs_only=False, search_query="", notifications_on=True,
+):
     height, width = screen.getmaxyx()
     compact = height < 29
     screen.erase()
-    _draw(screen, 0, "stagehands", color=_CYAN, attrs=curses.A_BOLD)
-    _draw(screen, 1, f"{task or 'All tasks'}  /  {len(rows)} roles", color=_DIM)
+    notify_badge = "" if notifications_on else "   [muted]"
+    _draw(screen, 0, "stagehands" + notify_badge, color=_CYAN, attrs=curses.A_BOLD)
+    header = f"{task or 'All tasks'}  /  {len(rows)} roles"
+    if search_query:
+        header += f"  /  /{search_query}"
+    _draw(screen, 1, header, color=_DIM)
     _draw(screen, 3, "NEEDS YOU" if needs_only else "ROLES", color=_CYAN, attrs=curses.A_BOLD)
     stride = 1 if compact else 2
     max_rows = max(1, min(len(rows), (height - (17 if compact else 24)) // stride))
@@ -499,9 +599,9 @@ def _controller_view(screen, task, rows, selected, links, inbox, tiled, message,
     if rows and len(tiled) < len(rows):
         _draw(screen, height - 5, f"{len(tiled)} panes on this page   G show selected", color=_DIM)
     _draw(screen, height - 4, message, color=_AMBER)
-    _draw(screen, height - 3, "↑↓ select  P approvals  N new  E edit  L link  W wake", color=_CYAN)
-    _draw(screen, height - 2, "U start   S prompt   D stop   H handoff   Q detach", color=_CYAN)
-    _draw(screen, height - 1, "? help   A activity   R review   T needs   I usage", color=_CYAN)
+    _draw(screen, height - 3, "↑↓ select  P approve  N new  E edit  L link  M task  / find", color=_CYAN)
+    _draw(screen, height - 2, "U start  S prompt  C cancel  D stop  H handoff  O shell  V cli", color=_CYAN)
+    _draw(screen, height - 1, "? help  A activity  R review  B run  T needs  I usage  Z del", color=_CYAN)
     screen.refresh()
 
 
@@ -534,6 +634,10 @@ def _new_role(screen, client: Client, task: str | None, rows: list[dict]):
             args["worktree"] = "existing"
         elif checkout == "Registered worktree path":
             args["worktree"] = str(Path(_input(screen, "Registered Git worktree path")).expanduser().resolve())
+        else:
+            branch = _input(screen, "Custom Git branch name (blank for automatic)")
+            if branch:
+                args["branch_name"] = branch
     if task not in {entry["label"] for entry in client.call("task.list")}:
         client.call("task.new", {"label": task})
     client.call("role.add", args)
@@ -555,6 +659,8 @@ def _role_action(screen, client: Client, row: dict, key: int):
         operation, done = "session.up", f"{_short(selector)} opened."
     elif key == ord("d"):
         operation, done = "session.down", f"{_short(selector)} stopped."
+    elif key == ord("c"):
+        operation, done = "session.interrupt", f"Interrupted {_short(selector)}."
     else:
         prompt = _input(screen, f"Prompt for {_short(selector)}", multiline=True)
         if not prompt:
@@ -571,6 +677,31 @@ def _role_action(screen, client: Client, row: dict, key: int):
         client.call(operation, arguments)
         return done
 
+    return perform
+
+
+def _delete_action(screen, client: Client, row: dict):
+    selector = row["selector"]
+    label = row["task_label"]
+    options = [
+        "Cancel",
+        f"Remove role {selector}",
+        f"Remove role {selector} (force dirty/unmerged)",
+        f"Delete task {label}",
+        f"Delete task {label} (force dirty/unmerged)",
+    ]
+    choice = _choose(screen, f"Delete {selector} or task {label}?", options)
+    if choice == "Cancel":
+        raise _Cancelled()
+    force = "(force" in choice
+    if choice.startswith("Remove role"):
+        def perform():
+            client.call("role.remove", {"selector": selector, "force": force})
+            return f"Removed {selector}."
+    else:
+        def perform():
+            client.call("task.delete", {"label": label, "force": force})
+            return f"Deleted task {label}."
     return perform
 
 
@@ -660,6 +791,9 @@ def _controller(screen, task: str | None) -> None:
     pane = os.environ.get("TMUX_PANE", "")
     rows, all_rows, links, inbox, tiled = [], [], [], [], {}
     needs_only = False
+    search_query = ""
+    notifications_on = True
+    tracker = NotificationTracker()
     selected, refresh_at = 0, 0.0
     message, tiled_roles = "", ()
     show_activity, activity, scroll = False, None, 0
@@ -668,7 +802,7 @@ def _controller(screen, task: str | None) -> None:
 
     def select_rows(previous):
         nonlocal rows, selected
-        rows = [row for row in all_rows if row.get("attention")] if needs_only else all_rows
+        rows = _filter_rows(all_rows, needs_only=needs_only, query=search_query)
         names = [row["selector"] for row in rows]
         selected = names.index(previous) if previous in names else min(selected, max(0, len(rows) - 1))
 
@@ -689,6 +823,8 @@ def _controller(screen, task: str | None) -> None:
                     message = str(exc)
                     activity = {"selector": previous, "error": message}
                 else:
+                    for alert_title, alert_body in tracker.observe(all_rows):
+                        _notify(alert_title, alert_body, enabled=notifications_on)
                     select_rows(previous)
                     all_roles = tuple(row["selector"] for row in all_rows)
                     if all_roles != tiled_roles and pane:
@@ -725,7 +861,10 @@ def _controller(screen, task: str | None) -> None:
                 elif key == ord("?"):
                     _show_help(screen, _BOARD_HELP)
                 continue
-            _controller_view(screen, task, rows, selected, links, inbox, tiled, message, needs_only=needs_only)
+            _controller_view(
+                screen, task, rows, selected, links, inbox, tiled, message,
+                needs_only=needs_only, search_query=search_query, notifications_on=notifications_on,
+            )
             key = screen.getch()
             if key == ord("?"):
                 _show_help(screen, _BOARD_HELP)
@@ -738,6 +877,33 @@ def _controller(screen, task: str | None) -> None:
                 needs_only = not needs_only
                 select_rows(previous)
                 continue
+            if key == ord("f"):
+                notifications_on = not notifications_on
+                message = "Notifications enabled." if notifications_on else "Notifications muted."
+                continue
+            if key == ord("/"):
+                previous = rows[selected]["selector"] if rows else None
+                try:
+                    search_query = _input(screen, "Filter roles (blank to clear)", search_query)
+                    select_rows(previous)
+                except _Cancelled:
+                    pass
+                continue
+            if key in (ord("m"), 9):
+                try:
+                    tasks = [entry["label"] for entry in client.call("task.list", autostart=False)]
+                    options = ["All tasks", *tasks]
+                    picked = _choose(screen, "Switch task view", options, task or "All tasks")
+                    task = None if picked == "All tasks" else picked
+                    tiled_roles = ()
+                    if pane:
+                        tmux.set_task_header(pane, task)
+                    message, refresh_at = f"Viewing {picked}.", 0
+                except _Cancelled:
+                    pass
+                except (OSError, OrchestrateError) as exc:
+                    message = str(exc)
+                continue
             if key in (ord("r"), ord("i")) and rows:
                 row = rows[selected]
                 mode = "review" if key == ord("r") else "usage"
@@ -749,6 +915,50 @@ def _controller(screen, task: str | None) -> None:
                         continue
                 _operator_panel(screen, client, workers, row["selector"], mode, repo=repo)
                 refresh_at = 0
+                continue
+            if key in (ord("b"), ord("!")) and rows:
+                row = rows[selected]
+                repo = None
+                if row.get("extra_repos"):
+                    try:
+                        repo = _choose(screen, "Repository to run", [row["repo"], *row["extra_repos"]])
+                    except _Cancelled:
+                        continue
+                _run_panel(screen, client, workers, row["selector"], repo=repo)
+                refresh_at = 0
+                continue
+            if key == ord("o") and rows and pane:
+                row = rows[selected]
+                try:
+                    details = client.call("session.inspect", {"selector": row["selector"]}, autostart=False)
+                    wt = details.get("worktree") or {}
+                    target_dir = details.get("workspace_root") or wt.get("path")
+                    if not target_dir:
+                        raise OrchestrateError(f"Start {row['selector']} first to open a shell in its worktree.")
+                    tmux.open_window(pane, f"sh:{_short(row['selector'])}", Path(target_dir))
+                    message = f"Opened shell for {_short(row['selector'])}."
+                except (OSError, OrchestrateError) as exc:
+                    message = str(exc)
+                continue
+            if key == ord("v") and rows and pane:
+                row = rows[selected]
+                try:
+                    decision = _choose(
+                        screen, f"Release {row['selector']} and open native CLI in tmux?", ["Cancel", "Open native CLI"],
+                    )
+                    if decision == "Open native CLI":
+                        native_info = client.call(
+                            "session.native", {"selector": row["selector"], "release": True}, autostart=False,
+                        )
+                        tmux.open_window(
+                            pane, f"cli:{_short(row['selector'])}",
+                            Path(native_info["cwd"]), native_info["command"],
+                        )
+                        message, refresh_at = f"Opened native CLI for {_short(row['selector'])}.", 0
+                except _Cancelled:
+                    pass
+                except (OSError, OrchestrateError) as exc:
+                    message = str(exc)
                 continue
             if key == ord("q"):
                 if session := tmux.session_id():
@@ -780,7 +990,10 @@ def _controller(screen, task: str | None) -> None:
                                 lambda: (client.call("task.archive", {"label": label}), f"Archived {label}.")[1]
                             )
                             message = "Working…"
-                    elif rows and key in map(ord, "eusdw"):
+                    elif rows and key == ord("z"):
+                        perform = _delete_action(screen, client, rows[selected])
+                        action, message = workers.submit(perform), "Working…"
+                    elif rows and key in map(ord, "eusdwc"):
                         perform = _role_action(screen, client, rows[selected], key)
                         action, message = workers.submit(perform), "Working…"
                     elif rows and key == ord("p"):
@@ -889,7 +1102,7 @@ def _role_view(screen, row, inbox, transcript, scroll, message):
     for offset, (line, color) in enumerate(content[max(0, bottom - room):bottom]):
         _draw(screen, top + offset, line, color=color)
     _draw(screen, height - 2, message, color=_AMBER)
-    _draw(screen, height - 1, "? help  U start  S prompt  D stop  ↑↓ scroll", color=_CYAN)
+    _draw(screen, height - 1, "? help  U start  S prompt  C cancel  D stop  ↑↓ scroll", color=_CYAN)
     screen.refresh()
 
 
@@ -942,7 +1155,7 @@ def _role(screen, selector: str) -> None:
                 scroll = min(scroll + 1, max(0, len(transcript.lines(screen.getmaxyx()[1] - 3)) - 1))
             elif key == curses.KEY_DOWN:
                 scroll = max(0, scroll - 1)
-            elif action is None and key in map(ord, "eusdw"):
+            elif action is None and key in map(ord, "eusdwc"):
                 try:
                     perform = _role_action(screen, client, row, key)
                     action, message = workers.submit(perform), "Working…"

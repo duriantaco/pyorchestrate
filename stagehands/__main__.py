@@ -4,6 +4,8 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
+import secrets
 import shlex
 import shutil
 import socket
@@ -41,10 +43,15 @@ def parser() -> argparse.ArgumentParser:
     add.add_argument("alias")
     add.add_argument("path", type=Path)
     repo.add_parser("list", parents=[fmt])
+    repo.add_parser("remove", parents=[fmt], help="Unregister an unused repository.").add_argument("alias")
     commands_config = repo.add_parser("commands", parents=[fmt], help="Show or set commands for a repository.")
     commands_config.add_argument("alias")
     commands_config.add_argument("--setup", help="Shell command for new worktrees. An empty value clears it.")
     commands_config.add_argument("--run", help="Shell command to run on demand. An empty value clears it.")
+    commands_config.add_argument("--teardown", help="Shell command run before deleting a worktree. Empty clears it.")
+    commands_config.add_argument("--setup-timeout", type=int, help="Timeout in seconds for setup commands.")
+    commands_config.add_argument("--run-timeout", type=int, help="Timeout in seconds for run commands.")
+    commands_config.add_argument("--teardown-timeout", type=int, help="Timeout in seconds for teardown commands.")
 
     task = group("task", "Manage persistent tasks.")
     task.add_parser("new", parents=[fmt]).add_argument("label")
@@ -58,6 +65,12 @@ def parser() -> argparse.ArgumentParser:
         ("restore", "Bring an archived task back to the board."),
     ):
         task.add_parser(name, parents=[fmt], help=help_text).add_argument("label")
+    task_delete = task.add_parser(
+        "delete", parents=[fmt], help="Stop a task's roles, clean up managed worktrees, and delete the task.",
+    )
+    task_delete.add_argument("label")
+    task_delete.add_argument("--force", action="store_true", help="Remove even with dirty worktrees or unmerged branches.")
+    task_delete.add_argument("--keep-branch", action="store_true", help="Preserve managed Git branches.")
 
     workflow = group("workflow", "Generate and apply reusable YAML workflows.")
     for name, help_text in (
@@ -85,9 +98,16 @@ def parser() -> argparse.ArgumentParser:
         entry.add_argument("--checkout-of", metavar="TASK/ROLE")
         entry.add_argument("--access", choices=("read", "write"))
         entry.add_argument("--base", dest="base_ref", help="Pin a new managed worktree to this Git revision.")
+        entry.add_argument("--branch", dest="branch_name", help="Custom Git branch name for a new managed worktree.")
         if name == "add":
             entry.add_argument("--model", help="Native model ID or alias for this role.")
             entry.add_argument("--assignment", help="Task to submit when the role first starts.")
+    role_remove = role.add_parser(
+        "remove", parents=[fmt], help="Stop a role, clean up its exclusive managed worktrees, and delete it.",
+    )
+    role_remove.add_argument("selector", metavar="TASK/ROLE")
+    role_remove.add_argument("--force", action="store_true", help="Remove even with dirty worktrees or unmerged branches.")
+    role_remove.add_argument("--keep-branch", action="store_true", help="Preserve managed Git branches.")
     configure = role.add_parser("configure", parents=[fmt], help="Set the role's model or assignment.")
     configure.add_argument("selector", metavar="TASK/ROLE")
     configure.add_argument("--model", help="Native model ID or alias. An empty value clears this override.")
@@ -96,14 +116,32 @@ def parser() -> argparse.ArgumentParser:
     activation.add_argument("selector", metavar="TASK/ROLE")
     activation.add_argument("mode", choices=("manual", "on_event", "disabled"))
 
+    quick = commands.add_parser(
+        "quick", aliases=["add"], parents=[fmt],
+        help="Auto-register the current repo and spin up an isolated agent in one command.",
+    )
+    quick.add_argument("prompt", nargs="?", help="Optional initial prompt for the agent.")
+    quick.add_argument("--path", type=Path, default=Path("."), help="Path inside a Git repository (default: .).")
+    quick.add_argument("--task", help="Task label (auto-generated if omitted).")
+    quick.add_argument("--role", default="agent", help="Role name (default: agent).")
+    quick.add_argument("--provider", choices=("codex", "claude"), help="Agent provider (auto-detected if omitted).")
+    quick.add_argument("--model", help="Native model ID or alias.")
+    quick.add_argument("--branch", dest="branch_name", help="Custom Git branch name for the worktree.")
+    quick.add_argument("--base", dest="base_ref", help="Git revision to branch from.")
+    quick.add_argument("--worktree", default="new", help="new (default), existing, or a registered worktree path.")
+    quick.add_argument("--board", dest="open_board", action="store_true", help="Open the tmux board after starting.")
+    quick.add_argument("--follow", action="store_true", help="Follow output after starting.")
+
     up = commands.add_parser("up", parents=[fmt], help="Open the picker or start selected roles.")
     up.add_argument("selectors", metavar="TASK/ROLE", nargs="*")
-    up.add_argument("--repo", help="Registered repo alias for a new role.")
+    up.add_argument("--repo", help="Registered repo alias for a new role (auto-detects current repo if omitted).")
     up.add_argument("--extra-repo", dest="extra_repos", action="append",
                     help="Add a managed repo worktree for a new role. May be repeated.")
     up.add_argument("--provider", choices=("codex", "claude"))
     up.add_argument("--profile")
     up.add_argument("--worktree", help="new, existing, or a registered checkout path.")
+    up.add_argument("--base", dest="base_ref", help="Pin a new managed worktree to this Git revision.")
+    up.add_argument("--branch", dest="branch_name", help="Custom Git branch name for a new managed worktree.")
     up.add_argument("--model", help="Native model ID or alias when creating a role.")
     up.add_argument("--assignment", help="Save a task when creating a role.")
     up.add_argument("--prompt", help="Start a turn with this prompt.")
@@ -159,6 +197,8 @@ def parser() -> argparse.ArgumentParser:
             entry.add_argument("--ci", dest="include_ci", action="store_true", help="Read PR checks using GitHub CLI.")
         if name in ("review", "run"):
             entry.add_argument("--repo", help="Select a repository alias (defaults to the primary repo).")
+        if name == "run":
+            entry.add_argument("--timeout", type=int, help="Override the command timeout in seconds.")
     board_view = commands.add_parser("board", aliases=["tui"], help="Open the interactive tmux orchestrator.")
     board_view.add_argument("task", nargs="?", help="Show roles for this task.")
     board_view.add_argument("--detach", action="store_true", help="Create the board and print the attach command.")
@@ -314,7 +354,8 @@ def show(data, json_output: bool = False) -> None:
             for checkout in data["worktrees"]:
                 print(f"  {checkout['repo']}  {checkout['path']}")
         elif worktree.get("path"):
-            print(f"Worktree  {worktree['path']}")
+            branch_info = f"  [{worktree['branch']}]" if worktree.get("branch") else ""
+            print(f"Worktree  {worktree['path']}{branch_info}")
         changes = data.get("changes")
         remainder = {k: v for k, v in data.items() if k in ("turn", "access_enforced", "history_error")}
         if changes:
@@ -403,6 +444,30 @@ def doctor(client: Client) -> dict:
         "version": VERSION, "state_path": str(client.state), "socket": str(client.path),
         "unix_socket": socket_support, "daemon": daemon, "tools": tools,
     }
+
+
+def _detect_provider(explicit: str | None) -> str:
+    if explicit:
+        return explicit
+    default = os.environ.get("STAGEHANDS_DEFAULT_PROVIDER", "").strip().lower()
+    if default in ("codex", "claude"):
+        return default
+    for candidate in ("claude", "codex"):
+        if shutil.which(candidate):
+            return candidate
+    raise OrchestrateError(
+        "No supported provider CLI (claude or codex) was found on PATH. Install one or pass --provider."
+    )
+
+
+def _quick_task_label(repo_alias: str, branch_name: str | None) -> str:
+    if branch_name:
+        cleaned = re.sub(r"[^A-Za-z0-9_-]+", "-", branch_name).strip("-_")
+        if cleaned and cleaned[0].isalnum():
+            return cleaned[:64]
+    suffix = secrets.token_hex(2)
+    base = repo_alias[:59]
+    return f"{base}-{suffix}"
 
 
 def present_events(client: Client, args: dict, *, jsonl: bool) -> None:
@@ -579,11 +644,39 @@ def execute(client: Client, args: argparse.Namespace) -> int | None:
         else:
             print("No roles need attention.")
         return
+    if cmd in ("quick", "add"):
+        repo_path = args.path.expanduser().resolve()
+        repo = client.call("repo.ensure", {"path": str(repo_path)})
+        provider = _detect_provider(args.provider)
+        task_label = args.task or _quick_task_label(repo["alias"], args.branch_name)
+        selector = f"{task_label}/{args.role}"
+        up_payload = {
+            "selector": selector,
+            "repo": repo["alias"],
+            "provider": provider,
+            "worktree": args.worktree,
+        }
+        for key in ("prompt", "model", "base_ref", "branch_name"):
+            if fields.get(key) is not None:
+                up_payload[key] = fields[key]
+        result = client.call("session.up", up_payload)
+        if json_output:
+            as_json(result)
+        else:
+            show(result)
+            print(f"Open the board with stagehands board {task_label}.")
+        if args.open_board:
+            from .terminal import board
+
+            board(task_label)
+        elif args.follow:
+            present_events(client, {"selector": selector, "follow": True}, jsonl=json_output)
+        return
     if cmd == "up":
         selectors = args.selectors
         overrides = {
             key: fields[key] for key in ("repo", "extra_repos", "provider", "profile", "worktree",
-                                        "prompt", "model", "assignment")
+                                        "prompt", "model", "assignment", "base_ref", "branch_name")
             if fields[key] is not None
         }
         if not selectors:
@@ -593,6 +686,14 @@ def execute(client: Client, args: argparse.Namespace) -> int | None:
             selectors = [selector]
         if len(selectors) > 1 and (overrides or args.follow):
             raise OrchestrateError("Use per-role options with one role at a time.")
+        if len(selectors) == 1 and "repo" not in overrides and "provider" in overrides:
+            existing = {row["selector"] for row in client.call("ps")}
+            if selectors[0] not in existing:
+                try:
+                    ensured = client.call("repo.ensure", {"path": str(Path.cwd().resolve())})
+                    overrides["repo"] = ensured["alias"]
+                except OrchestrateError:
+                    pass
         results = [client.call("session.up", {"selector": selector, **overrides}) for selector in selectors]
         if json_output:
             as_json(results[0] if len(results) == 1 else results)

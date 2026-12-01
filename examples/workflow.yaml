@@ -4,7 +4,8 @@ task: example
 agents:
   implementer:
     provider: codex
-    # extra_repos: [api, docs]  # Optional. Register each additional repo first.
+    # branch: feat/example        # Optional. Custom Git branch name for the managed worktree.
+    # extra_repos: [api, docs]    # Optional. Register each additional repo first.
     prompt: |
       Fix the issue and run the relevant tests.
     expected_outcome: A proposed fix and a summary of the test results.

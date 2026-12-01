@@ -20,15 +20,16 @@ The board opens in tmux. The **Orchestrator** pane shows your agents, their curr
 
 ![The tmux workspace shows the Orchestrator, implementer, reviewer, and test roles in separate panes.](docs/assets/tmux-workspace.png)
 
-- **N** adds a role and asks for its provider, model, assignment, and Git checkout. A new role starts inactive.
+- **N** adds a role and asks for its provider, model, assignment, Git checkout, and optional custom branch name. A new role starts inactive.
 - **E** edits the selected role's assignment and model. The model selection applies to the next turn and keeps the same native conversation ID.
 - **U** starts the role. Its saved assignment becomes its first prompt unless a handoff is ready to deliver.
-- **S** sends a follow-up. **D** stops the role while retaining its worktree and conversation. **Enter** focuses its pane.
+- **S** sends a follow-up. **C** interrupts the active turn. **D** stops the role while retaining its worktree and conversation. **Enter** focuses its pane.
 - **A** opens the selected role's live Activity view. See commands, file edits, approvals, turn results, and handoffs as the provider reports them. Use the arrow keys to scroll, **End** to jump to the latest activity, and **Esc** to go back.
-- **R** opens the role's Git diff. Press **C** there to read GitHub PR checks for the branch. [Review a role](docs/guide.md#review-a-role)
-- **T** filters to roles that need attention. **I** shows the selected role's usage and any allowance the provider reported. [Activity and usage](docs/guide.md#activity-and-usage)
+- **R** opens the role's Git diff. Press **C** there to read GitHub PR checks for the branch. **B** (or **!**) runs the repository's saved test/run command in a scrollable panel. [Review a role](docs/guide.md#review-a-role)
+- **O** opens a companion shell in the selected role's worktree. **V** releases and opens the native provider CLI in a new tmux window.
+- **T** filters to roles that need attention. **/** searches roles by name, repo, provider, or state. **M** (or **Tab**) switches tasks inside the board. **F** mutes or unmutes desktop/terminal notifications. **I** shows the selected role's usage and any allowance the provider reported. [Activity and usage](docs/guide.md#activity-and-usage)
 - **P** opens the selected role's pending approval. Read the request and choose **Approve** or **Deny**. [Board controls](docs/guide.md#board-controls)
-- **X** archives the selected task after confirmation. Reopen it with `stagehands task restore TASK`. [Workspace setup and archive](docs/guide.md#workspace-setup-and-archive)
+- **X** archives the selected task after confirmation (`stagehands task restore TASK`). **Z** deletes a role or task and prunes its managed worktrees and branches. [Workspace setup and archive](docs/guide.md#workspace-setup-and-archive)
 - **?** opens shortcut help. Prompts, assignments, and handoff messages wrap and support multiline paste. **Ctrl+N** adds a new line and **Enter** submits.
 - **L** creates a directional link. The board shows an **AGENT** sender for native tool handoffs or **OPERATOR** for a handoff you initiate.
 - **W** sets the selected role's wake mode. Automatic wake requires an eligible recipient and a link set to wake on handoff.
@@ -108,16 +109,27 @@ handoffs:
     wake: manual
 ```
 
-The link lets you send a handoff with **H** on the board. You can also ask a managed Codex role to send one using its handoff tool. With manual wake, the handoff waits in the reviewer's inbox until you start the role. Use `wake: on-handoff` to let an incoming handoff start an eligible recipient. The recipient gets the handoff along with its saved assignment. Applying the YAML reuses matching roles and links. Use the board or CLI to change existing roles and routes.
+The link lets you send a handoff with **H** on the board. Both managed Codex and Claude Code roles can also send one natively using the `stagehands_handoff` tool. With manual wake, the handoff waits in the reviewer's inbox until you start the role. Use `wake: on-handoff` to let an incoming handoff start an eligible recipient. The recipient gets the handoff along with its saved assignment. Applying the YAML reuses matching roles and links. Use the board or CLI to change existing roles and routes.
 
 ## Work on a task
 
-Register a local Git repository. This creates no agent or worktree. Run `stagehands up` for the terminal picker, or specify the task and role directly.
+Start an isolated agent directly from any local Git repository in one command (auto-registering the repo if needed):
+
+```sh
+stagehands quick 'Find why changes to imported modules can leave the scan cache stale.' \
+  --branch fix/scan-cache --board
+```
+
+Or register repositories explicitly and specify tasks, roles, custom branches, and lifecycle scripts (`setup`, `run`, `teardown`, plus `.worktreeinclude` and repo-committed `.stagehands.yaml`):
 
 ```sh
 stagehands repo add cli ~/src/my-cli
-stagehands up cache-fix/implementer --repo cli --provider codex \
+stagehands repo commands cli --setup 'npm ci' --run 'npm test' --teardown 'rm -rf .cache' --setup-timeout 300
+stagehands up cache-fix/implementer --repo cli --provider codex --branch fix/scan-cache \
   --prompt 'Find why changes to imported modules can leave the scan cache stale.'
+stagehands role remove cache-fix/implementer          # prune exclusive worktrees & branch
+stagehands task delete cache-fix                      # clean up an entire task
+stagehands repo remove cli                            # unregister an unused repo
 ```
 
 The short form records the task and role and provisions its Git worktree. For an existing role, `up` uses its saved provider and checkouts. Defining roles with `task new` and `role add` leaves them unstarted. Use `--worktree existing` for the registered checkout, a registered worktree path to select it directly, or `role add --checkout-of TASK/ROLE --access read` to share an exact checkout. Codex confirms its read-only sandbox for a read-only role.
@@ -174,7 +186,7 @@ stagehands up cache-fix/reviewer
 
 Roles start with zero links. This route sends the message and selected diff in one direction. With manual wake, the handoff remains in the inbox until the operator starts the recipient. Use `--file`, `--test-result`, or `--ci-url` for other evidence. Claude's restricted tool inventory is verified in read-only roles. `inspect` distinguishes that provider restriction from Codex's read-only sandbox.
 
-For automatic wake, set the target's `role activation` to `on_event` and the link's wake policy to `on-handoff`. An explicit `down`, a disabled role, or `automation pause TASK` blocks automatic dispatch. A handoff bound to a conversation stays with that conversation after a replacement. Managed Codex threads started with the handoff tool can submit a scoped handoff over an enabled route.
+For automatic wake, set the target's `role activation` to `on_event` and the link's wake policy to `on-handoff`. An explicit `down`, a disabled role, or `automation pause TASK` blocks automatic dispatch. A handoff bound to a conversation stays with that conversation after a replacement. Managed Codex and Claude Code roles started with the `stagehands_handoff` tool can submit a scoped handoff over an enabled route.
 
 ## Local state and verification
 

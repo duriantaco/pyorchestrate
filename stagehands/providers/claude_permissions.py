@@ -1,4 +1,4 @@
-"""Route Claude's MCP permission prompts to the active turn's operator."""
+"""Route Claude's MCP permission prompts and native handoffs to the active turn's operator."""
 
 from __future__ import annotations
 
@@ -17,10 +17,15 @@ from ..errors import OrchestrateError
 
 
 PERMISSION_METHOD = "claude/permission/request"
+HANDOFF_METHOD = "stagehands/handoff"
 _SERVER = "stagehands"
 _TOOL = "permission_prompt"
+_HANDOFF_TOOL = "stagehands_handoff"
+HANDOFF_MCP_TOOL = f"mcp__{_SERVER}__{_HANDOFF_TOOL}"
 _SOCKET_ENV = "STAGEHANDS_CLAUDE_PERMISSION_SOCKET"
 _TOKEN_ENV = "STAGEHANDS_CLAUDE_PERMISSION_TOKEN"
+_ALLOW_PERMISSIONS_ENV = "STAGEHANDS_CLAUDE_ALLOW_PERMISSIONS"
+_ALLOW_HANDOFF_ENV = "STAGEHANDS_CLAUDE_ALLOW_HANDOFF"
 _MAX_FRAME = 1024 * 1024
 _MCP_VERSIONS = {"2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"}
 _TOOL_SCHEMA = {
@@ -34,6 +39,31 @@ _TOOL_SCHEMA = {
             "tool_use_id": {"type": "string"},
         },
         "required": ["tool_name", "input"],
+    },
+}
+_HANDOFF_TOOL_SCHEMA = {
+    "name": _HANDOFF_TOOL,
+    "description": "Send a result to an explicitly linked role in the current stagehands task.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "target": {"type": "string", "description": "The recipient as TASK/ROLE."},
+            "message": {"type": "string", "description": "The result or work to hand over."},
+            "request_id": {"type": "string", "description": "Optional idempotency key."},
+            "evidence": {
+                "type": "object",
+                "properties": {
+                    "repo": {"type": "string", "description": "Source repo alias for files or diff. Defaults to the primary repo."},
+                    "diff": {"type": "boolean", "description": "Include the source worktree diff."},
+                    "files": {"type": "array", "items": {"type": "string"}, "description": "Source-relative files."},
+                    "test_result": {"type": "string"},
+                    "ci_url": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+        },
+        "required": ["target", "message"],
+        "additionalProperties": False,
     },
 }
 
@@ -54,6 +84,16 @@ def _valid_prompt(prompt: object) -> bool:
     )
 
 
+def _valid_handoff(params: object) -> bool:
+    return (
+        isinstance(params, dict)
+        and isinstance(params.get("target"), str)
+        and bool(params["target"].strip())
+        and isinstance(params.get("message"), str)
+        and bool(params["message"].strip())
+    )
+
+
 async def _close(writer: asyncio.StreamWriter) -> None:
     writer.close()
     try:
@@ -63,10 +103,18 @@ async def _close(writer: asyncio.StreamWriter) -> None:
 
 
 class PermissionBridge:
-    """Own the private permission socket for exactly one Claude turn."""
+    """Own the private MCP socket for exactly one Claude turn."""
 
-    def __init__(self, on_request: Callable[[str, str, dict], Awaitable[dict]]):
+    def __init__(
+        self,
+        on_request: Callable[[str, str, dict], Awaitable[dict]],
+        *,
+        allow_permissions: bool = True,
+        allow_handoff: bool = False,
+    ):
         self._on_request = on_request
+        self._allow_permissions = allow_permissions
+        self._allow_handoff = allow_handoff
         self._directory = None
         self._server = None
         self._clients: set[asyncio.Task] = set()
@@ -85,13 +133,19 @@ class PermissionBridge:
                 self._connected, path=path, start_serving=False, limit=_MAX_FRAME,
             )
             path.chmod(0o600)
+            env = {
+                _SOCKET_ENV: str(path),
+                _TOKEN_ENV: self._token,
+                _ALLOW_PERMISSIONS_ENV: "1" if self._allow_permissions else "0",
+                _ALLOW_HANDOFF_ENV: "1" if self._allow_handoff else "0",
+            }
             fd = os.open(config, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as file:
                 json.dump({"mcpServers": {_SERVER: {
                     "type": "stdio",
                     "command": sys.executable,
                     "args": ["-P", "-m", "stagehands.providers.claude_permissions"],
-                    "env": {_SOCKET_ENV: str(path), _TOKEN_ENV: self._token},
+                    "env": env,
                 }}}, file)
             await self._server.start_serving()
         except BaseException as error:
@@ -99,7 +153,10 @@ class PermissionBridge:
             if isinstance(error, OSError):
                 raise OrchestrateError(f"Cannot start the Claude permission bridge: {error}") from error
             raise
-        self.argv = ("--mcp-config", str(config), "--permission-prompt-tool", f"mcp__{_SERVER}__{_TOOL}")
+        if self._allow_permissions:
+            self.argv = ("--mcp-config", str(config), "--permission-prompt-tool", f"mcp__{_SERVER}__{_TOOL}")
+        else:
+            self.argv = ("--strict-mcp-config", "--mcp-config", str(config), "--allowedTools", HANDOFF_MCP_TOOL)
         return self
 
     async def __aexit__(self, *_exception) -> None:
@@ -131,6 +188,10 @@ class PermissionBridge:
         result = await self._on_request(wire_id, PERMISSION_METHOD, prompt)
         return isinstance(result, dict) and result.get("decision") == "accept"
 
+    async def _handoff(self, params: dict) -> dict:
+        wire_id = uuid4().hex
+        return await self._on_request(wire_id, HANDOFF_METHOD, params)
+
     async def _receive(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         pending = ()
         try:
@@ -138,13 +199,36 @@ class PermissionBridge:
             if not isinstance(request, dict):
                 return
             received = request.get("token")
-            prompt = request.get("prompt")
             if (
                 not isinstance(received, str)
                 or not received.isascii()
                 or not compare_digest(received, self._token)
-                or not _valid_prompt(prompt)
             ):
+                return
+            method = request.get("method")
+            if method == HANDOFF_METHOD:
+                params = request.get("params")
+                if not self._allow_handoff or not _valid_handoff(params):
+                    writer.write(_frame({"ok": False, "error": "Handoffs are not enabled for this turn."}))
+                    await writer.drain()
+                    return
+                operation = asyncio.create_task(self._handoff(params))
+                disconnect = asyncio.create_task(reader.read(1))
+                pending = (operation, disconnect)
+                done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                if disconnect in done:
+                    return
+                try:
+                    result = operation.result()
+                except Exception as exc:
+                    writer.write(_frame({"ok": False, "error": str(exc)}))
+                else:
+                    writer.write(_frame({"ok": True, "result": result}))
+                await writer.drain()
+                return
+
+            prompt = request.get("prompt")
+            if not self._allow_permissions or not _valid_prompt(prompt):
                 return
             approval = asyncio.create_task(self._decision(prompt))
             disconnect = asyncio.create_task(reader.read(1))
@@ -167,24 +251,40 @@ class PermissionBridge:
             await _close(writer)
 
 
-async def _ask_operator(prompt: dict) -> bool:
+async def _socket_call(payload: dict) -> dict | None:
     path, token = os.environ.get(_SOCKET_ENV), os.environ.get(_TOKEN_ENV)
-    if not path or not token or not _valid_prompt(prompt):
-        return False
-    request = _frame({"token": token, "prompt": prompt})
+    if not path or not token:
+        return None
+    request = _frame({"token": token, **payload})
     if len(request) > _MAX_FRAME:
-        return False
+        return None
     try:
         reader, writer = await asyncio.open_unix_connection(path, limit=_MAX_FRAME)
         try:
             writer.write(request)
             await writer.drain()
             result = json.loads(await reader.readline())
-            return isinstance(result, dict) and result.get("approved") is True
+            return result if isinstance(result, dict) else None
         finally:
             await _close(writer)
     except (ValueError, OSError):
+        return None
+
+
+async def _ask_operator(prompt: dict) -> bool:
+    if not _valid_prompt(prompt):
         return False
+    result = await _socket_call({"prompt": prompt})
+    return isinstance(result, dict) and result.get("approved") is True
+
+
+async def _send_handoff(params: dict) -> dict:
+    if not _valid_handoff(params):
+        return {"ok": False, "error": "Handoff requires a non-empty target (TASK/ROLE) and message."}
+    result = await _socket_call({"method": HANDOFF_METHOD, "params": params})
+    if not isinstance(result, dict):
+        return {"ok": False, "error": "Could not reach stagehands daemon for handoff."}
+    return result
 
 
 def _send(request_id: int | str | None, **fields) -> None:
@@ -192,13 +292,35 @@ def _send(request_id: int | str | None, **fields) -> None:
     sys.stdout.buffer.flush()
 
 
-async def _call(request_id: int | str, arguments: dict) -> None:
-    if await _ask_operator(arguments):
-        decision = {"behavior": "allow"}
-    else:
-        decision = {"behavior": "deny", "message": "Permission was not granted by the operator."}
-    # Claude requires one text content block containing JSON and no structuredContent.
-    _send(request_id, result={"content": [{"type": "text", "text": json.dumps(decision)}]})
+async def _call(request_id: int | str, tool_name: str, arguments: dict) -> None:
+    if tool_name == _TOOL:
+        if await _ask_operator(arguments):
+            decision = {"behavior": "allow"}
+        else:
+            decision = {"behavior": "deny", "message": "Permission was not granted by the operator."}
+        # Claude requires one text content block containing JSON and no structuredContent.
+        _send(request_id, result={"content": [{"type": "text", "text": json.dumps(decision)}]})
+        return
+    if tool_name == _HANDOFF_TOOL:
+        response = await _send_handoff(arguments)
+        if response.get("ok"):
+            _send(request_id, result={
+                "content": [{"type": "text", "text": json.dumps(response.get("result", {}))}],
+            })
+        else:
+            _send(request_id, result={
+                "content": [{"type": "text", "text": str(response.get("error") or "Handoff failed.")}],
+                "isError": True,
+            })
+
+
+def _enabled_tools() -> list[dict]:
+    tools = []
+    if os.environ.get(_ALLOW_PERMISSIONS_ENV, "1") == "1":
+        tools.append(_TOOL_SCHEMA)
+    if os.environ.get(_ALLOW_HANDOFF_ENV, "0") == "1":
+        tools.append(_HANDOFF_TOOL_SCHEMA)
+    return tools
 
 
 async def _stdio() -> None:
@@ -207,6 +329,8 @@ async def _stdio() -> None:
         lambda: asyncio.StreamReaderProtocol(reader), sys.stdin.buffer,
     )
     calls: dict[int | str, asyncio.Task] = {}
+    tools = _enabled_tools()
+    allowed_names = {tool["name"] for tool in tools}
     try:
         while line := await reader.readline():
             try:
@@ -239,12 +363,13 @@ async def _stdio() -> None:
             elif method == "ping":
                 _send(request_id, result={})
             elif method == "tools/list":
-                _send(request_id, result={"tools": [_TOOL_SCHEMA]})
+                _send(request_id, result={"tools": tools})
             elif method == "tools/call":
-                if params.get("name") != _TOOL or request_id in calls:
-                    _send(request_id, error={"code": -32602, "message": "Invalid permission tool call"})
+                tool_name = params.get("name")
+                if not isinstance(tool_name, str) or tool_name not in allowed_names or request_id in calls:
+                    _send(request_id, error={"code": -32602, "message": "Invalid tool call"})
                     continue
-                task = asyncio.create_task(_call(request_id, params.get("arguments")))
+                task = asyncio.create_task(_call(request_id, tool_name, params.get("arguments")))
                 calls[request_id] = task
                 task.add_done_callback(lambda task, key=request_id: _call_done(calls, key, task))
             else:

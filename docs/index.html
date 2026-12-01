@@ -86,7 +86,10 @@ source .venv/bin/activate
 stagehands daemon start
 </code></pre>
 <h3 id="open-your-first-board">Open your first board</h3>
-<p>The example uses two existing Git clones, <code>./api</code> and <code>./web</code>. Run these commands from their parent directory, or replace the paths with the locations of your clones.</p>
+<p>For a quick single-agent task inside any local Git repository, run <code>quick</code> (auto-registering the repo if needed):</p>
+<pre><code class="language-sh">stagehands quick 'Fix checkout validation and run the tests.' --branch fix/checkout --board
+</code></pre>
+<p>For multi-repo or multi-agent workflows, the example below uses two existing Git clones, <code>./api</code> and <code>./web</code>. Run these commands from their parent directory, or replace the paths with the locations of your clones.</p>
 <pre><code class="language-sh">stagehands repo add api ./api
 stagehands repo add web ./web
 stagehands workflow init --repo api
@@ -171,6 +174,7 @@ agents:
 <li><strong><code>provider</code></strong> selects <code>codex</code> or <code>claude</code>.</li>
 <li><strong><code>prompt</code></strong> and <strong><code>expected_outcome</code></strong> become the role's saved assignment. The outcome tells the agent what to produce. Check the actual result in the role output.</li>
 <li><strong><code>extra_repos</code></strong> optionally lists additional registered repos for a role. For example, set <code>repo: web</code> and <code>extra_repos: [api, docs]</code> under one agent to give it three sibling worktrees.</li>
+<li><strong><code>branch</code></strong> optionally sets a custom Git branch name for a new managed worktree (for example, <code>branch: feat/checkout-v2</code>).</li>
 <li><strong><code>repo</code></strong> under a role takes priority over the top-level <code>repo</code>. Pass <code>--repo api</code> to <code>workflow apply</code> to fill in a default when the YAML omits a top-level repo.</li>
 <li><strong><code>handoffs</code></strong> is optional. Omit it for independent roles in a new task.</li>
 </ul>
@@ -179,7 +183,7 @@ agents:
 </code></pre>
 <p>Treat applying a workflow as creating or reusing definitions. A repeat apply reuses matching roles and links. If a saved assignment, repo, or link policy conflicts, the apply fails as a whole. For an existing role, use <strong>E</strong> or <code>role configure</code> to change its assignment. Choose a new task name to apply a revised workflow as a separate task.</p>
 <h2 id="handoffs">Handoffs</h2>
-<p>A link defines one route between roles in a task. Send a handoff with <strong>H</strong> or the CLI. A managed Codex role can also send one when its <code>stagehands_handoff</code> tool is available.</p>
+<p>A link defines one route between roles in a task. Send a handoff with <strong>H</strong> or the CLI. Managed Codex and Claude Code roles can also send one natively when the <code>stagehands_handoff</code> tool is available.</p>
 <h3 id="keep-the-review-manual">Keep the review manual</h3>
 <p>Append this top-level block to the YAML and run <code>stagehands workflow apply</code> again to add the route.</p>
 <pre><code class="language-yaml">handoffs:
@@ -225,15 +229,15 @@ stagehands role activation checkout-v2/web-reviewer on_event
 </tr>
 <tr>
 <td><strong>N</strong> / <strong>E</strong></td>
-<td>Add a role or edit its assignment and model</td>
+<td>Add a role (with optional custom branch) or edit its assignment and model</td>
 </tr>
 <tr>
 <td><strong>U</strong></td>
 <td>Start the selected role and pick up pending handoffs</td>
 </tr>
 <tr>
-<td><strong>S</strong></td>
-<td>Send a prompt, starting the role if needed</td>
+<td><strong>S</strong> / <strong>C</strong></td>
+<td>Send a prompt, or interrupt an active turn</td>
 </tr>
 <tr>
 <td><strong>A</strong></td>
@@ -244,8 +248,24 @@ stagehands role activation checkout-v2/web-reviewer on_event
 <td>Open the selected role's diff and use <strong>C</strong> to load PR checks</td>
 </tr>
 <tr>
-<td><strong>T</strong></td>
-<td>Filter to roles that need attention</td>
+<td><strong>B</strong> / <strong>!</strong></td>
+<td>Run the repository's saved test/run command in a scrollable panel</td>
+</tr>
+<tr>
+<td><strong>O</strong> / <strong>V</strong></td>
+<td>Open a companion shell in the role's worktree, or release and open its native CLI</td>
+</tr>
+<tr>
+<td><strong>T</strong> / <strong>/</strong></td>
+<td>Toggle the Needs you filter, or search roles by name, repo, provider, or state</td>
+</tr>
+<tr>
+<td><strong>M</strong> / <strong>Tab</strong></td>
+<td>Switch task view (<code>All tasks</code> or a single task) without detaching</td>
+</tr>
+<tr>
+<td><strong>F</strong></td>
+<td>Mute or unmute terminal and macOS notifications</td>
 </tr>
 <tr>
 <td><strong>P</strong></td>
@@ -268,8 +288,8 @@ stagehands role activation checkout-v2/web-reviewer on_event
 <td>Stop a role and keep its worktree and conversation</td>
 </tr>
 <tr>
-<td><strong>X</strong></td>
-<td>Archive the selected task after confirmation</td>
+<td><strong>X</strong> / <strong>Z</strong></td>
+<td>Archive a task (keeping worktrees), or delete a role/task and prune worktrees &amp; branches</td>
 </tr>
 <tr>
 <td><strong>Q</strong></td>
@@ -281,7 +301,7 @@ stagehands role activation checkout-v2/web-reviewer on_event
 <p>From any tmux pane, press <strong>Ctrl+B</strong> then <strong>D</strong> to detach. Use <code>stagehands board checkout-v2</code> again to return.</p>
 <h2 id="activity-and-usage">Activity and usage</h2>
 <p>Activity shows the current action and elapsed time, plus a timeline of commands, file edits, approvals, turn results, and handoffs the provider reports. If a role is waiting for approval, select it and press <strong>P</strong>. Scroll through the request, use the left or right arrow to choose <strong>Approve</strong> or <strong>Deny</strong>, and press <strong>Enter</strong>. The dialog starts on <strong>Cancel</strong>. From the CLI, use <code>stagehands approvals</code> to list requests and <code>stagehands approve</code> or <code>stagehands deny</code> with the request ID.</p>
-<p>Press <strong>T</strong> to see roles with a pending approval or handoff, a failed turn, or a conversation that needs recovery. Press <strong>T</strong> again to show all roles. Press <strong>I</strong> on a role to see tokens in its active native conversation and any allowance the provider has reported for that sign-in. Account allowance is shared across roles using the same provider configuration and profile. The view shows the observation time and resets when reported, and shows which data is unavailable.</p>
+<p>Press <strong>T</strong> to see roles with a pending approval or handoff, a failed turn, or a conversation that needs recovery. Press <strong>T</strong> again to show all roles. The board also emits terminal (OSC 9) and macOS notifications when a role needs attention or finishes a turn—press <strong>F</strong> to mute them or set <code>STAGEHANDS_NOTIFY=off</code> (or <code>bell</code>). Press <strong>I</strong> on a role to see tokens in its active native conversation and any allowance the provider has reported for that sign-in. Account allowance is shared across roles using the same provider configuration and profile. The view shows the observation time and resets when reported, and shows which data is unavailable.</p>
 <p>Use these commands to see role status, stream a role's events, or inspect its checkout and session. Press <strong>Ctrl+C</strong> to exit the watcher.</p>
 <pre><code class="language-sh">stagehands ps
 stagehands needs checkout-v2
@@ -304,16 +324,21 @@ stagehands handoff checkout-v2/full-stack checkout-v2/web-reviewer \
   --message 'Review the API changes.' --repo api --diff
 </code></pre>
 <h2 id="workspace-setup-and-archive">Workspace setup and archive</h2>
-<p>Save a setup command and a run or test command for a registered repo. Setup runs once per new managed worktree before the agent starts. If it fails, update the command as needed and start the role again to retry in the same checkout. <code>run</code> executes the saved command in the role's checkout, prints its output, and returns its exit status. Use commands that finish within 60 seconds.</p>
-<pre><code class="language-sh">stagehands repo commands api --setup 'npm ci' --run 'npm test'
-stagehands up checkout-v2/api-dev
-stagehands run checkout-v2/api-dev
+<p>Save setup, run, and teardown commands (and custom timeouts) for a registered repo, or commit shared defaults in <code>.stagehands.yaml</code> (or <code>.stagehands/config.yaml</code>) at the repository root. You can also add a <code>.worktreeinclude</code> file in the repository root to copy gitignored local files (like <code>.env.local</code>) into each newly created managed worktree without overwriting tracked files.</p>
+<p>Lifecycle commands receive <code>STAGEHANDS_ROOT_PATH</code>, <code>STAGEHANDS_WORKTREE_PATH</code>, <code>STAGEHANDS_REPO_ALIAS</code>, <code>STAGEHANDS_TASK</code>, <code>STAGEHANDS_ROLE</code>, <code>STAGEHANDS_SELECTOR</code>, and <code>STAGEHANDS_BRANCH</code> in their environment. Setup runs once per new managed worktree before the agent starts (default timeout 300s). <code>run</code> executes the saved command in the role's checkout (default timeout 120s, overridable with <code>--timeout</code>). <code>teardown</code> runs before removing a managed worktree via <code>role remove</code> or <code>task delete</code>.</p>
+<pre><code class="language-sh">stagehands repo commands api --setup 'npm ci' --run 'npm test' --teardown 'rm -rf .cache' \
+  --setup-timeout 600 --run-timeout 180
+stagehands up checkout-v2/api-dev --branch feat/checkout-v2
+stagehands run checkout-v2/api-dev --timeout 300
 </code></pre>
-<p>Run <code>stagehands repo commands api</code> to see the saved settings. Pass an empty string to <code>--setup</code> or <code>--run</code> to clear that command. The settings come from commands you save locally. Already provisioned worktrees keep their current setup.</p>
-<p>Press <strong>X</strong> to archive a task from the board. Archiving stops its managed roles and hides it from the board, while keeping files, branches, and history. Restoring makes it visible again. Start a role explicitly to reopen its conversation.</p>
+<p>Run <code>stagehands repo commands api</code> to see the saved settings. Pass an empty string to <code>--setup</code>, <code>--run</code>, or <code>--teardown</code> to clear that command. Local commands saved with <code>repo commands</code> override repo-committed <code>.stagehands.yaml</code> defaults. Already provisioned worktrees keep their current setup.</p>
+<p>Press <strong>X</strong> to archive a task from the board (keeping files, branches, and history), or <strong>Z</strong> to delete a role or task and prune its managed worktrees and branches.</p>
 <pre><code class="language-sh">stagehands task archive checkout-v2
 stagehands task list --all
 stagehands task restore checkout-v2
+stagehands role remove checkout-v2/api-dev
+stagehands task delete checkout-v2 --keep-branch
+stagehands repo remove api
 </code></pre>
 <h2 id="native-sessions">Native sessions</h2>
 <p>stagehands saves the provider's conversation ID, checkout, and configuration directory with the role. Stop a role and reopen that same conversation with <code>resume</code>.</p>

@@ -12,7 +12,7 @@ import shutil
 from uuid import UUID, uuid4
 
 from ..errors import HistoryUnavailable, OrchestrateError
-from .claude_permissions import PermissionBridge
+from .claude_permissions import HANDOFF_MCP_TOOL, PermissionBridge
 from .codex import NoticeHandler, RequestHandler
 
 
@@ -43,13 +43,16 @@ def _require_profile(profile: str | None) -> None:
         )
 
 
-def _read_flags(access: str) -> tuple[str, ...]:
+def _read_flags(access: str, *, include_empty_mcp: bool = True) -> tuple[str, ...]:
     if access != "read":
         return ()
-    return (
+    base = (
         "--restricted", "--disable-slash-commands", "--tools", ",".join(sorted(_READ_TOOLS)),
-        "--permission-mode", "dontAsk", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
+        "--permission-mode", "dontAsk",
     )
+    if not include_empty_mcp:
+        return base
+    return (*base, "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
 
 
 def native_argv(
@@ -144,6 +147,7 @@ class Claude:
         access: str = "write",
         config_dir: Path | None = None,
         allow_reserved: bool = False,
+        allow_handoff: bool = False,
         model: str | None = None,
     ):
         self.cwd = cwd.resolve(strict=True)
@@ -156,6 +160,7 @@ class Claude:
         self.resolved_model: str | None = None
         self.read_only_toolset_verified = False
         self._allow_reserved = allow_reserved
+        self.allow_handoff = allow_handoff
         self._opened = False
         self._native_id: str | None = None
         self._label: str | None = None
@@ -301,9 +306,17 @@ class Claude:
     @asynccontextmanager
     async def _permission_flags(self) -> AsyncIterator[tuple[str, ...]]:
         if self.access == "read":
-            yield (*_read_flags(self.access), "--permission-prompts", "none")
+            if self.allow_handoff:
+                async with PermissionBridge(
+                    self.on_request, allow_permissions=False, allow_handoff=True,
+                ) as bridge:
+                    yield (*_read_flags(self.access, include_empty_mcp=False), *bridge.argv, "--permission-prompts", "none")
+            else:
+                yield (*_read_flags(self.access), "--permission-prompts", "none")
         else:
-            async with PermissionBridge(self.on_request) as bridge:
+            async with PermissionBridge(
+                self.on_request, allow_permissions=True, allow_handoff=self.allow_handoff,
+            ) as bridge:
                 yield ("--permission-mode", "manual", *bridge.argv)
 
     async def _run_turn(
@@ -409,7 +422,10 @@ class Claude:
                 )
             if self.access == "read":
                 tools = frame.get("tools")
-                if not isinstance(tools, list) or any(not isinstance(tool, str) or tool not in _READ_TOOLS for tool in tools):
+                allowed_tools = _READ_TOOLS | ({HANDOFF_MCP_TOOL} if self.allow_handoff else set())
+                if not isinstance(tools, list) or any(
+                    not isinstance(tool, str) or tool not in allowed_tools for tool in tools
+                ):
                     raise OrchestrateError("Claude Code did not confirm the restricted read-only tool set.")
                 self.read_only_toolset_verified = True
             if not output.initialized:

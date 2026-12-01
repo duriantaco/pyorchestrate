@@ -22,7 +22,7 @@ from . import VERSION
 from .activity import EVENT_KINDS, project
 from .client import MAX_FRAME, PROTOCOL
 from .errors import HistoryUnavailable, OrchestrateError
-from .lifecycle import run_command
+from .lifecycle import run_command, validate_timeout, workspace_env
 from .providers import codex
 from .review import inspect_review
 from .routing import Routing
@@ -30,6 +30,7 @@ from .runtime import home, private_directory, socket_path
 from .store import Store
 from .usage import account_usage_update, role_usage_update, summarize_account, summarize_role
 from .workflow import WorkflowAgent, parse_workflow
+from .workspace import Workspace
 
 
 TURN_EVENTS = {
@@ -282,6 +283,7 @@ class Service:
             factory = self.provider_factory if session["provider"] == "codex" else module.Claude
         options = {"allow_handoff": managed} if session["provider"] == "codex" else {
             "allow_reserved": session.get("native_materialized") == 0,
+            "allow_handoff": managed,
         }
         provider = factory(
             Path(session["native_cwd"]), session["profile"], notice, request, access=access,
@@ -404,7 +406,10 @@ class Service:
             command = self.store.workspace_command(worktree, "setup")
             if command is None:
                 return
-            result = await run_command(command, Path(worktree["path"]))
+            timeout = self.store.workspace_timeout(worktree, "setup")
+            result = await run_command(
+                command, Path(worktree["path"]), timeout=timeout, env=workspace_env(role, worktree),
+            )
             if result["exit_code"] != 0:
                 outcome = "timed out" if result["timed_out"] else f"exited {result['exit_code']}"
                 output = "".join(c for c in result["output"] if c.isprintable() or c in "\n\t").strip()
@@ -413,7 +418,9 @@ class Service:
             self.store.mark_workspace_setup_complete(worktree["id"])
             self._enabled(self.store._role_by_id(role["id"]))
 
-    async def _run_workspace(self, selector: str, repo: str | None = None) -> dict:
+    async def _run_workspace(self, selector: str, repo: str | None = None, timeout: int | None = None) -> dict:
+        if timeout is not None:
+            validate_timeout(timeout, "run")
         role = self.store.role(selector)
         async with self.role_locks[role["id"]]:
             role = self.store._role_by_id(role["id"])
@@ -426,7 +433,73 @@ class Service:
                 command = self.store.workspace_command(worktree, "run")
                 if command is None:
                     raise OrchestrateError(f"No run command configured for {worktree['repo']}.")
-                return await run_command(command, Path(worktree["path"]))
+                resolved_timeout = float(timeout) if timeout is not None else self.store.workspace_timeout(worktree, "run")
+                return await run_command(
+                    command, Path(worktree["path"]), timeout=resolved_timeout, env=workspace_env(role, worktree),
+                )
+
+    async def _cleanup_worktrees(
+        self, role: dict, worktrees: list[dict], *, force: bool = False, delete_branch: bool = True,
+    ) -> dict:
+        """Validate, run teardown hooks, remove Git worktrees, and optionally delete branches."""
+        workspaces: list[tuple[dict, Workspace]] = []
+        for wt in worktrees:
+            ws = Workspace(
+                repo=Path(wt["repo_path"]),
+                path=Path(wt["path"]),
+                branch=wt["branch"],
+                base=wt["base_ref"],
+            )
+            if not force and wt["provisioned"] and Path(wt["path"]).is_dir():
+                ws.check_removable()
+            workspaces.append((wt, ws))
+
+        teardown_results = []
+        for wt, _ws in workspaces:
+            if not wt["provisioned"] or not Path(wt["path"]).is_dir():
+                continue
+            try:
+                command = self.store.workspace_command(wt, "teardown")
+            except OrchestrateError:
+                if force:
+                    continue
+                raise
+            if command is None:
+                continue
+            timeout = self.store.workspace_timeout(wt, "teardown")
+            result = await run_command(
+                command, Path(wt["path"]), timeout=timeout, env=workspace_env(role, wt),
+            )
+            teardown_results.append({"repo": wt["repo"], **result})
+            if result["exit_code"] != 0 and not force:
+                outcome = "timed out" if result["timed_out"] else f"exited {result['exit_code']}"
+                output = "".join(c for c in result["output"] if c.isprintable() or c in "\n\t").strip()
+                detail = f"\n{output}" if output else ""
+                raise OrchestrateError(
+                    f"Workspace teardown {outcome} for {role['selector']} ({wt['repo']}).{detail}"
+                )
+
+        removed_worktrees = []
+        deleted_branches = []
+        workspaces_root = (self.store.home / "workspaces").resolve()
+        for wt, ws in workspaces:
+            branch_deleted = await asyncio.to_thread(
+                ws.remove, force=force, delete_branch=delete_branch,
+            )
+            removed_worktrees.append(wt["path"])
+            if branch_deleted and wt["branch"]:
+                deleted_branches.append(wt["branch"])
+            parent = Path(wt["path"]).parent
+            if parent.is_dir() and parent.resolve().is_relative_to(workspaces_root) and parent.resolve() != workspaces_root:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    pass
+        return {
+            "removed_worktrees": removed_worktrees,
+            "deleted_branches": deleted_branches,
+            "teardown": teardown_results,
+        }
 
     @staticmethod
     def _binding_conflict(role: dict, **given) -> None:
@@ -456,7 +529,8 @@ class Service:
         prompt: str | None = None, model: str | None = None, assignment: str | None = None,
         *, resume: bool = False,
         request_id: str | None = None, automatic_handoff: str | None = None,
-        extra_repos: list[str] | None = None,
+        extra_repos: list[str] | None = None, base_ref: str | None = None,
+        branch_name: str | None = None,
     ) -> dict:
         role = self.store.find_role(selector)
         if role is None:
@@ -471,12 +545,16 @@ class Service:
                 role = self.store.add_role(
                     selector, provider, repo, profile, worktree=worktree or "new", model=model,
                     assignment=assignment if assignment is not None else prompt, extra_repos=extra_repos,
+                    base_ref=base_ref, branch_name=branch_name,
                 )
             model = assignment = None  # The saved configuration has already been validated.
         async with self.role_locks[role["id"]]:
             role = self.store._role_by_id(role["id"])
             self._enabled(role)
-            self._binding_conflict(role, repo=repo, provider=provider, profile=profile, extra_repos=extra_repos)
+            self._binding_conflict(
+                role, repo=repo, provider=provider, profile=profile, extra_repos=extra_repos,
+                base_ref=base_ref, branch_name=branch_name,
+            )
             if any(value is not None and role[key] != value for key, value in (
                 ("model", model), ("assignment", assignment),
             )):
@@ -938,6 +1016,69 @@ class Service:
                             await self._down_locked(current, suspend=False)
             return result
 
+    async def remove_role(self, selector: str, *, force: bool = False, keep_branch: bool = False) -> dict:
+        role = self.store.role(selector)
+        async with self.role_locks[role["id"]]:
+            role = self.store._role_by_id(role["id"])
+            dependents = [
+                r["selector"] for r in self.db.execute(
+                    """SELECT tasks.label || '/' || roles.name AS selector
+                    FROM roles JOIN tasks ON tasks.id = roles.task_id
+                    WHERE roles.checkout_role_id = ? ORDER BY selector""",
+                    (role["id"],),
+                )
+            ]
+            if dependents:
+                raise OrchestrateError(
+                    f"Cannot remove {role['selector']} while other roles share its checkout: "
+                    f"{', '.join(dependents)}. Remove them first."
+                )
+            exclusive = self.store.exclusive_managed_worktrees(role["id"])
+            # Pre-validate dirty worktrees BEFORE stopping or releasing the provider!
+            if not force:
+                for wt in exclusive:
+                    if wt["provisioned"] and Path(wt["path"]).is_dir():
+                        Workspace(
+                            repo=Path(wt["repo_path"]), path=Path(wt["path"]),
+                            branch=wt["branch"], base=wt["base_ref"],
+                        ).check_removable()
+            await self._release(self._session(role["active_session_id"]))
+            cleanup = await self._cleanup_worktrees(
+                role, exclusive, force=force, delete_branch=not keep_branch,
+            )
+            self.store.delete_role_records(role["id"])
+            self._wake_viewers()
+            return {"selector": selector, "removed": True, **cleanup}
+
+    async def delete_task(self, label: str, *, force: bool = False, keep_branch: bool = False) -> dict:
+        task = self.store.task(label)
+        async with self.task_locks[task["id"]]:
+            roles = self.store.roles(label, include_archived=True)
+            worktrees = self.store.task_managed_worktrees(task["id"])
+            if not force:
+                for wt in worktrees:
+                    if wt["provisioned"] and Path(wt["path"]).is_dir():
+                        Workspace(
+                            repo=Path(wt["repo_path"]), path=Path(wt["path"]),
+                            branch=wt["branch"], base=wt["base_ref"],
+                        ).check_removable()
+            for role in roles:
+                async with self.role_locks[role["id"]]:
+                    current = self.store._role_by_id(role["id"])
+                    await self._release(self._session(current["active_session_id"]))
+            context_role = roles[0] if roles else {
+                "task_label": label, "name": "", "selector": label,
+            }
+            cleanup = await self._cleanup_worktrees(
+                context_role, worktrees, force=force, delete_branch=not keep_branch,
+            )
+            self.store.delete_task_records(label)
+            self._wake_viewers()
+            return {
+                "label": label, "deleted": True, "removed_roles": [r["selector"] for r in roles],
+                **cleanup,
+            }
+
     async def fresh(self, selector: str) -> dict:
         role = self.store.role(selector)
         async with self.role_locks[role["id"]]:
@@ -1070,6 +1211,7 @@ class Service:
                         selector, agent.provider, agent.repo, checkout_of=checkout_of,
                         access=agent.access, assignment=agent.assignment, model=agent.model,
                         extra_repos=list(agent.extra_repos), base_ref=agent.base,
+                        branch_name=agent.branch,
                     )
                     if agent.name in automatic:
                         role = self.routing.activation(selector, "on_event")
@@ -1101,6 +1243,7 @@ class Service:
             "access": agent.access,
             "model": agent.model,
             "base_ref": agent.base,
+            "branch_name": agent.branch,
             "assignment": agent.assignment,
         }
         if automatic:
@@ -1118,6 +1261,10 @@ class Service:
             return {"stopping": True}
         if op == "repo.add":
             return self.store.add_repo(args["alias"], Path(args["path"]))
+        if op == "repo.ensure":
+            return self.store.ensure_repo(Path(args["path"]), alias=args.get("alias"))
+        if op == "repo.remove":
+            return self.store.remove_repo(args["alias"])
         if op == "repo.list":
             return self.store.repos()
         if op == "repo.commands":
@@ -1130,10 +1277,22 @@ class Service:
             return self.store.tasks(include_archived=args.get("include_archived", False))
         if op in ("task.archive", "task.restore"):
             return await self._task_archive(args["label"], archived=op == "task.archive")
+        if op == "task.delete":
+            return await self.delete_task(
+                args["label"],
+                force=bool(args.get("force", False)),
+                keep_branch=bool(args.get("keep_branch", False)),
+            )
         if op == "workflow.apply":
             return self._apply_workflow(args)
         if op == "role.add":
             return self.store.add_role(**args)
+        if op == "role.remove":
+            return await self.remove_role(
+                args["selector"],
+                force=bool(args.get("force", False)),
+                keep_branch=bool(args.get("keep_branch", False)),
+            )
         if op == "role.reconfigure":
             return self._reconfigure(**args)
         if op == "role.configure":
