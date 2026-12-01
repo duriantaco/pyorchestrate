@@ -24,6 +24,7 @@ from .errors import OrchestrateError
 from .notifications import NotificationTracker, notify as _notify
 from .review import review_summary
 from .runtime import home
+from .setup import ensure_tmux
 from .usage import usage_summary
 
 
@@ -230,8 +231,7 @@ class _Tmux:
 
 def board(task: str | None = None, *, detach: bool = False) -> None:
     """Open, or reattach to, a persistent interactive workspace."""
-    if not shutil.which("tmux"):
-        raise OrchestrateError("The terminal workspace requires tmux.")
+    ensure_tmux(interactive=not detach)
     if not detach and not (sys.stdin.isatty() and sys.stdout.isatty()):
         raise OrchestrateError("The terminal workspace needs a terminal. Use --detach to start it in the background.")
     state = home()

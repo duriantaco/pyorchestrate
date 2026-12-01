@@ -20,6 +20,7 @@ from stagehands.lifecycle import copy_worktree_includes, load_repo_config
 from stagehands.notifications import NotificationTracker, notify
 from stagehands.providers.claude import Claude, _Output
 from stagehands.providers.claude_permissions import HANDOFF_MCP_TOOL, HANDOFF_METHOD, PermissionBridge
+from stagehands.setup import detect_tmux_installer, doctor_warnings, ensure_tmux, format_doctor, tmux_install_hint
 from stagehands.store import Store
 from stagehands.terminal import _delete_action, _filter_rows, _role_action
 from stagehands.workflow import load_workflow_text
@@ -552,6 +553,70 @@ class NotificationsAndBoardErgonomicsTests(unittest.TestCase):
         perform_task_del = _delete_action(Screen([curses.KEY_DOWN, curses.KEY_DOWN, curses.KEY_DOWN, 10]), client, row)
         self.assertEqual(perform_task_del(), "Deleted task feat.")
         client.call.assert_called_once_with("task.delete", {"label": "feat", "force": False})
+
+
+class SetupAndDoctorTests(unittest.TestCase):
+    def test_detect_tmux_installer_across_platforms(self):
+        self.assertEqual(
+            detect_tmux_installer(platform="darwin", which=lambda n: "/opt/homebrew/bin/brew" if n == "brew" else None),
+            ("Homebrew", ["brew", "install", "tmux"]),
+        )
+        with patch("stagehands.setup._sudo_prefix", return_value=["sudo"]):
+            self.assertEqual(
+                detect_tmux_installer(platform="linux", which=lambda n: "/usr/bin/apt-get" if n == "apt-get" else None),
+                ("apt", ["sudo", "apt-get", "install", "-y", "tmux"]),
+            )
+            self.assertEqual(
+                detect_tmux_installer(platform="linux", which=lambda n: "/usr/bin/dnf" if n == "dnf" else None),
+                ("dnf", ["sudo", "dnf", "install", "-y", "tmux"]),
+            )
+        self.assertIn("brew install tmux", tmux_install_hint(platform="darwin", which=lambda _: None))
+
+    def test_doctor_warnings_and_formatting_flag_missing_tmux_and_providers(self):
+        report = {
+            "version": "0.2.0",
+            "state_path": "/tmp/state",
+            "daemon": {"state": "stopped"},
+            "tools": {
+                "git": {"path": "/usr/bin/git", "version": "git 2.40"},
+                "codex": {"path": None, "version": None},
+                "claude": {"path": "/usr/local/bin/claude", "version": "2.1.333"},
+                "tmux": {"path": None, "version": None},
+                "gh": {"path": None, "version": None},
+            },
+        }
+        report["warnings"] = doctor_warnings(
+            report, platform="darwin", which=lambda n: "/opt/homebrew/bin/brew" if n == "brew" else None,
+        )
+        components = [w["component"] for w in report["warnings"]]
+        self.assertEqual(components, ["tmux", "gh", "daemon"])
+        self.assertIn("brew install tmux", report["warnings"][0]["message"])
+        rendered = "\n".join(format_doctor(report))
+        self.assertIn("Warnings:", rendered)
+        self.assertIn("[WARNING] tmux is not installed", rendered)
+
+    def test_ensure_tmux_prompts_and_installs_or_warns_cleanly(self):
+        with patch("stagehands.setup.shutil.which", return_value=None), \
+             patch("stagehands.setup.detect_tmux_installer", return_value=("Homebrew", ["brew", "install", "tmux"])), \
+             patch("stagehands.setup.sys.stdin") as stdin, \
+             patch("stagehands.setup.sys.stdout") as stdout, \
+             patch("stagehands.setup.install_tmux") as install_mock, \
+             patch("builtins.input", return_value="y"):
+            stdin.isatty.return_value = True
+            stdout.isatty.return_value = True
+            ensure_tmux(interactive=True)
+            install_mock.assert_called_once()
+
+        with patch("stagehands.setup.shutil.which", return_value=None), \
+             patch("stagehands.setup.detect_tmux_installer", return_value=("Homebrew", ["brew", "install", "tmux"])), \
+             patch("stagehands.setup.tmux_install_hint", return_value="Install it with: brew install tmux"), \
+             patch("stagehands.setup.sys.stdin") as stdin, \
+             patch("stagehands.setup.sys.stdout") as stdout, \
+             patch("builtins.input", return_value="n"):
+            stdin.isatty.return_value = True
+            stdout.isatty.return_value = True
+            with self.assertRaisesRegex(OrchestrateError, "brew install tmux"):
+                ensure_tmux(interactive=True)
 
 
 if __name__ == "__main__":

@@ -17,6 +17,7 @@ from . import VERSION
 from .client import Client, DaemonUnavailable
 from .errors import OrchestrateError
 from .runtime import home, socket_path
+from .setup import doctor_warnings, ensure_tmux, format_doctor, tmux_install_hint
 from .workflow import DEFAULT_PATH, load_workflow, write_template
 
 
@@ -202,7 +203,9 @@ def parser() -> argparse.ArgumentParser:
     board_view = commands.add_parser("board", aliases=["tui"], help="Open the interactive tmux orchestrator.")
     board_view.add_argument("task", nargs="?", help="Show roles for this task.")
     board_view.add_argument("--detach", action="store_true", help="Create the board and print the attach command.")
-    commands.add_parser("doctor", parents=[fmt], help="Check local tools and Unix socket support.")
+    doctor_cmd = commands.add_parser("doctor", parents=[fmt], help="Check local tools and Unix socket support.")
+    doctor_cmd.add_argument("--fix", action="store_true", help="Offer to install missing dependencies (such as tmux).")
+    doctor_cmd.add_argument("--yes", action="store_true", help="Confirm dependency installation without prompting.")
     commands.add_parser("approvals", parents=[fmt], help="List pending operator decisions.")
     for name in ("approve", "deny"):
         commands.add_parser(name, parents=[fmt], help=f"{name.capitalize()} a provider request.").add_argument("id")
@@ -440,10 +443,12 @@ def doctor(client: Client) -> dict:
         daemon = client.call("daemon.status", autostart=False)
     except DaemonUnavailable:
         daemon = {"state": "stopped"}
-    return {
+    report = {
         "version": VERSION, "state_path": str(client.state), "socket": str(client.path),
         "unix_socket": socket_support, "daemon": daemon, "tools": tools,
     }
+    report["warnings"] = doctor_warnings(report)
+    return report
 
 
 def _detect_provider(explicit: str | None) -> str:
@@ -489,7 +494,14 @@ def execute(client: Client, args: argparse.Namespace) -> int | None:
         board(args.task, detach=args.detach)
         return
     if cmd == "doctor":
-        show(doctor(client), json_output)
+        if args.fix and not shutil.which("tmux"):
+            ensure_tmux(interactive=not args.yes, auto_install=args.yes)
+        report = doctor(client)
+        if json_output:
+            as_json(report)
+        else:
+            for line in format_doctor(report):
+                print(line)
         return
     if cmd == "daemon":
         if action == "start":
@@ -668,7 +680,17 @@ def execute(client: Client, args: argparse.Namespace) -> int | None:
         if args.open_board:
             from .terminal import board
 
-            board(task_label)
+            try:
+                board(task_label)
+            except OrchestrateError as error:
+                if not shutil.which("tmux"):
+                    print(f"stagehands: warning: {error}", file=sys.stderr)
+                    print(
+                        f"Your agent is running. Follow it with: stagehands watch {selector} --follow",
+                        file=sys.stderr,
+                    )
+                    return
+                raise
         elif args.follow:
             present_events(client, {"selector": selector, "follow": True}, jsonl=json_output)
         return

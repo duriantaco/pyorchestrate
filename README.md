@@ -50,7 +50,7 @@ stagehands role configure cache-fix/reviewer --model sonnet \
 
 ```sh
 uv tool install stagehands    # or: pipx install stagehands
-stagehands doctor
+stagehands doctor --fix       # checks tools and offers to install tmux if missing
 stagehands daemon start
 ```
 
