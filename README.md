@@ -48,20 +48,28 @@ stagehands role configure cache-fix/reviewer --model sonnet \
 
 ## Install
 
+One-line install (macOS & Linux, Python 3.11+; creates an isolated venv automatically so it won't hit PEP 668):
+
 ```sh
-uv tool install stagehands    # or: pipx install stagehands
+curl -fsSL https://raw.githubusercontent.com/duriantaco/stagehands/main/install.sh | sh
+```
+
+Or install with `uv` / `pipx`:
+
+```sh
+uv tool install git+https://github.com/duriantaco/stagehands.git
+# or once published on PyPI:
+# uv tool install stagehands    # or: pipx install stagehands
 stagehands doctor --fix       # checks tools and offers to install tmux if missing
 stagehands daemon start
 ```
 
-To install from source instead:
+To install from a local clone instead:
 
 ```sh
 git clone https://github.com/duriantaco/stagehands.git
 cd stagehands
-python3 -m venv .venv
-.venv/bin/python -m pip install .
-source .venv/bin/activate
+./install.sh                  # or STAGEHANDS_EDITABLE=1 ./install.sh for development
 ```
 
 Sign in to each provider using its native CLI. stagehands starts `codex app-server` or Claude's headless CLI with the saved configuration directory. Codex 0.172.0 app-server mode and Claude Code 2.1.332 headless mode report a compatibility error for unsupported named profiles. Use `CODEX_HOME` or `CLAUDE_CONFIG_DIR` before starting a daemon to select a separate provider configuration directory. [Codex app-server protocol](https://learn.chatgpt.com/docs/app-server) · [Claude CLI reference](https://code.claude.com/docs/en/cli-reference)

@@ -75,14 +75,15 @@
 
         <h2 id="quickstart">Quickstart</h2>
 <h3 id="install-and-sign-in">Install and sign in</h3>
-<p>Use macOS or Linux with Python 3.11 or newer, Git, and at least one provider CLI. Install tmux to use the board. The other stagehands commands work in a regular terminal.</p>
-<p>Run these commands from the stagehands source directory.</p>
-<pre><code class="language-sh">python3 -m venv .venv
-.venv/bin/python -m pip install .
-source .venv/bin/activate
+<p>Use macOS or Linux with Python 3.11 or newer, Git, and at least one provider CLI. Install <code>tmux</code> to use the board (<code>stagehands doctor --fix</code> can detect your package manager and install it for you). The other stagehands commands work in a regular terminal.</p>
+<p>Install into an isolated environment with one command (avoids PEP 668 system-Python errors and links <code>~/.local/bin/stagehands</code>):</p>
+<pre><code class="language-sh">curl -fsSL https://raw.githubusercontent.com/duriantaco/stagehands/main/install.sh | sh
+</code></pre>
+<p>Or from a local clone:</p>
+<pre><code class="language-sh">./install.sh
 </code></pre>
 <p>Open <code>codex</code> or <code>claude</code> and sign in before starting agents. Use the same provider in both roles if you sign in to just one. Back in the shell, run the checks and start the daemon.</p>
-<pre><code class="language-sh">stagehands doctor
+<pre><code class="language-sh">stagehands doctor --fix
 stagehands daemon start
 </code></pre>
 <h3 id="open-your-first-board">Open your first board</h3>

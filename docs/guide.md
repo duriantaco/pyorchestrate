@@ -6,20 +6,24 @@ Run Codex and Claude Code roles from one terminal board. Give each role a Git ch
 
 ### Install and sign in
 
-Use macOS or Linux with Python 3.11 or newer, Git, and at least one provider CLI. Install tmux to use the board. The other stagehands commands work in a regular terminal.
+Use macOS or Linux with Python 3.11 or newer, Git, and at least one provider CLI. Install `tmux` to use the board (`stagehands doctor --fix` can detect your package manager and install it for you). The other stagehands commands work in a regular terminal.
 
-Run these commands from the stagehands source directory.
+Install into an isolated environment with one command (avoids PEP 668 system-Python errors and links `~/.local/bin/stagehands`):
 
 ```sh
-python3 -m venv .venv
-.venv/bin/python -m pip install .
-source .venv/bin/activate
+curl -fsSL https://raw.githubusercontent.com/duriantaco/stagehands/main/install.sh | sh
+```
+
+Or from a local clone:
+
+```sh
+./install.sh
 ```
 
 Open `codex` or `claude` and sign in before starting agents. Use the same provider in both roles if you sign in to just one. Back in the shell, run the checks and start the daemon.
 
 ```sh
-stagehands doctor
+stagehands doctor --fix
 stagehands daemon start
 ```
 
