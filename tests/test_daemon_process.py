@@ -51,7 +51,9 @@ _DAEMON = dedent("""
                     service.stopping.set()
                     return
                 (fd,) = fds
-                task = asyncio.create_task(serve_peer(socket.socket(fileno=fd)))
+                peer = socket.socket(fileno=fd)
+                control.sendall(b'A')
+                task = asyncio.create_task(serve_peer(peer))
                 connections.add(task)
                 task.add_done_callback(connections.discard)
 
@@ -170,6 +172,10 @@ class DaemonProcessTests(unittest.TestCase):
         with connection:
             with peer:
                 socket.send_fds(self.control, [b"C"], [peer.fileno()])
+                # Wait until the daemon installs the transferred fd before closing our
+                # copy; on macOS closing an in-flight SCM_RIGHTS socket early can race
+                # with XNU unp_gc and surface as EOF / BrokenPipeError.
+                self.assertEqual(self.control.recv(1), b"A", self.log.read_text())
             result = subprocess.run(
                 [sys.executable, "-c", _CLI, str(connection.fileno()), *args, "--json"],
                 pass_fds=(connection.fileno(),), env=self.env,
