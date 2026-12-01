@@ -477,7 +477,7 @@ def picker(client: Client) -> tuple[str, dict]:
 
 def doctor(client: Client) -> dict:
     tools = {}
-    for name in ("git", "codex", "claude", "gemini", "tmux", "gh", "skylos"):
+    for name in ("git", "codex", "claude", "gemini", "tmux", "gh"):
         exe = shutil.which(name)
         version = None
         if exe:
